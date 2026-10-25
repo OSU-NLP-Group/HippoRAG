@@ -6,6 +6,7 @@ from openai import OpenAI
 from ..utils.config_utils import BaseConfig
 from ..utils.llm_utils import TextChatMessage
 from ..utils.logging_utils import get_logger
+from ..utils.key_rotation import KeyRotator, parse_api_keys
 from ..utils.openai_utils import validate_openai_base_url
 from .base import BaseLLM, LLMConfig, normalize_generation_token_params
 from .gateways import GatewaySpec, chat_max_tokens_key, find_gateway
@@ -45,12 +46,19 @@ class OpenAICompatibleGatewayLLM(BaseLLM):
         self.cache_file_name = os.path.join(self.cache_dir, f"{self.llm_name.replace('/', '_')}_cache.sqlite")
         self.max_retries = global_config.max_retry_attempts
         self._init_llm_config()
-        self.openai_client = OpenAI(
-            base_url=self.llm_base_url,
-            api_key=api_key,
-            max_retries=self.max_retries,
-            timeout=5 * 60,
-        )
+        # Comma-separated keys in the env var enable rotation; KeyRotator retries instead of the SDK.
+        api_keys = parse_api_keys(api_key)
+        clients = [
+            OpenAI(
+                base_url=self.llm_base_url,
+                api_key=key,
+                max_retries=self.max_retries if len(api_keys) == 1 else 0,
+                timeout=5 * 60,
+            )
+            for key in api_keys
+        ]
+        self.openai_client = clients[0]
+        self.key_rotator = KeyRotator(clients, max_rounds=self.max_retries + 1)
 
     def _init_llm_config(self) -> None:
         generate_params = {
@@ -75,7 +83,7 @@ class OpenAICompatibleGatewayLLM(BaseLLM):
         params = normalize_generation_token_params(self.llm_config.generate_params, kwargs, target_token_key)
         params["messages"] = messages
         logger.debug(f"Calling {name} Chat Completions API with model {params['model']}")
-        response = self.openai_client.chat.completions.create(**params)
+        response = self.key_rotator.call(lambda client: client.chat.completions.create(**params))
         if len(response.choices) != 1:
             raise ValueError(f"HippoRAG expected exactly one {name} choice, received {len(response.choices)}.")
         choice = response.choices[0]
@@ -108,4 +116,4 @@ class OpenAICompatibleGatewayLLM(BaseLLM):
         return response_message, metadata
 
     def close(self) -> None:
-        self.openai_client.close()
+        self.key_rotator.close()

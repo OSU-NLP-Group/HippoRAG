@@ -2,6 +2,8 @@ import argparse
 import json
 import logging
 import os
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import List
 
@@ -10,6 +12,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 from src.hipporag.HippoRAG import HippoRAG
 from src.hipporag.StandardRAG import StandardRAG
+from src.hipporag.llm.gateways import find_gateway
 from src.hipporag.utils.config_utils import BaseConfig
 from src.hipporag.utils.misc_utils import string_to_bool
 
@@ -57,13 +60,36 @@ def get_gold_answers(samples):
     return gold_answers
 
 
+def adopt_legacy_openie(config: BaseConfig) -> None:
+    """Stamp a legacy OpenIE file (no provenance) with the current config so HippoRAG reuses it instead of refusing it."""
+    legacy_path = os.path.join(config.save_dir, f"openie_results_ner_{config.llm_name.replace('/', '_')}.json")
+    working_dir = os.path.join(config.save_dir, f"{config.llm_name.replace('/', '_')}_{config.embedding_model_name.replace('/', '_')}")
+    state_path = os.path.join(working_dir, "openie_state.json")
+    if os.path.isfile(state_path):
+        return
+    with open(legacy_path, encoding="utf-8") as file:
+        legacy = json.load(file)
+    if "provenance" in legacy:
+        raise ValueError(f"{legacy_path} already has provenance; drop --adopt_legacy_openie")
+    # Provenance needs a live instance; build it in a scratch dir that has no legacy file to trip validation.
+    with tempfile.TemporaryDirectory() as scratch, HippoRAG(global_config=replace(config, save_dir=scratch)) as probe:
+        provenance = probe._current_openie_provenance()
+    os.makedirs(working_dir, exist_ok=True)
+    with open(state_path, "w", encoding="utf-8") as file:
+        json.dump({**legacy, "provenance": provenance}, file)
+    logging.warning("Adopted legacy OpenIE %s as %s", legacy_path, state_path)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="HippoRAG retrieval and QA experiments")
     parser.add_argument("--dataset", default="musique", help="Dataset name under reproduce/dataset")
     parser.add_argument("--rag_type", choices=["hipporag", "standard"], default="hipporag", help="Retrieval method; standard reproduces the DPR-style dense baseline")
-    parser.add_argument("--llm_base_url", default="https://api.openai.com/v1", help="OpenAI-compatible LLM base URL")
+    parser.add_argument("--llm_base_url", help="OpenAI-compatible LLM base URL; defaults to the gateway's URL for prefixed names (google/, deepseek/, ...) and to OpenAI otherwise")
+    parser.add_argument("--llm_api_key_env", help="Env var holding the LLM key(s); comma-separated keys rotate")
+    parser.add_argument("--embedding_base_url", help="OpenAI-compatible embedding base URL")
+    parser.add_argument("--embedding_api_key_env", help="Env var holding the embedding key(s); comma-separated keys rotate")
     parser.add_argument("--llm_name", default="gpt-4o-mini", help="LLM model name")
-    parser.add_argument("--embedding_name", default="nvidia/NV-Embed-v2", help="Embedding model name")
+    parser.add_argument("--embedding_name", default="text-embedding-3-large", help="Embedding model name")
     parser.add_argument("--embedding_provider", choices=["openai", "transformers", "vllm", "gritlm", "nvembed", "contriever", "cohere"], help="Explicit embedding provider; otherwise inferred from the model name")
     parser.add_argument("--azure_endpoint", help="Azure OpenAI resource endpoint")
     parser.add_argument("--azure_api_version", help="Azure OpenAI API version for chat completions")
@@ -71,10 +97,12 @@ def parse_args():
     parser.add_argument("--azure_embedding_endpoint", help="Azure OpenAI resource endpoint for embeddings")
     parser.add_argument("--azure_embedding_api_version", help="Azure OpenAI embeddings API version; defaults to --azure_api_version")
     parser.add_argument("--azure_embedding_deployment", help="Azure OpenAI embedding deployment name; defaults to --embedding_name")
-    parser.add_argument("--embedding_batch_size", type=int, default=8, help="Embedding batch size")
+    parser.add_argument("--embedding_batch_size", type=int, default=100, help="Embedding batch size")
     parser.add_argument("--force_index_from_scratch", default="false", help="Rebuild graph state while reusing compatible stored embeddings/OpenIE")
     parser.add_argument("--force_openie_from_scratch", default="false", help="Regenerate OpenIE only in a fresh/empty index directory")
     parser.add_argument("--openie_mode", choices=["online", "offline", "Transformers-offline"], default="online", help="OpenIE execution mode")
+    parser.add_argument("--index_only", default="false", help="Only build the index (embeddings, OpenIE, graph); skip retrieval and QA")
+    parser.add_argument("--adopt_legacy_openie", default="false", help="Reuse a shipped openie_results_ner_<llm>.json that predates provenance tracking")
     parser.add_argument("--save_dir", default="outputs", help="Output directory prefix; custom values retain the legacy _<dataset> suffix")
     return parser.parse_args()
 
@@ -101,7 +129,10 @@ def main():
 
     config = BaseConfig(
         save_dir=save_dir,
-        llm_base_url=args.llm_base_url,
+        llm_base_url=args.llm_base_url or (None if find_gateway(args.llm_name) else "https://api.openai.com/v1"),
+        llm_api_key_env=args.llm_api_key_env,
+        embedding_base_url=args.embedding_base_url,
+        embedding_api_key_env=args.embedding_api_key_env,
         llm_name=args.llm_name,
         azure_endpoint=args.azure_endpoint,
         azure_api_version=args.azure_api_version,
@@ -123,8 +154,12 @@ def main():
     )
     logging.basicConfig(level=logging.INFO)
     rag_class = HippoRAG if args.rag_type == "hipporag" else StandardRAG
+    if string_to_bool(args.adopt_legacy_openie):
+        adopt_legacy_openie(config)
     with rag_class(global_config=config) as rag:
         rag.index(docs)
+        if string_to_bool(args.index_only):
+            return
         rag.rag_qa(queries=queries, gold_docs=gold_docs, gold_answers=gold_answers)
 
 

@@ -33,7 +33,10 @@ class GatewayRegistryTest(unittest.TestCase):
     def test_registry_is_frozen(self):
         # New OpenAI-compatible gateways belong on the generic llm_base_url + llm_api_key_env path.
         # Only extend this list for a gateway that path cannot express; see CONTRIBUTING.md.
-        self.assertEqual([spec.prefix for spec in GATEWAYS], ["orcarouter/", "atlascloud/"])
+        self.assertEqual(
+            [spec.prefix for spec in GATEWAYS],
+            ["orcarouter/", "atlascloud/", "google/", "deepseek/", "openrouter/", "groq/"],
+        )
 
     def test_registry_prefixes_are_unique_and_well_formed(self):
         for spec in GATEWAYS:

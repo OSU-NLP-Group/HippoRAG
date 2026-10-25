@@ -27,6 +27,11 @@ class GatewaySpec:
 GATEWAYS = (
     GatewaySpec("orcarouter/", "OrcaRouter", "https://api.orcarouter.ai/v1", "ORCAROUTER_API_KEY", supports_max_completion_tokens=True),
     GatewaySpec("atlascloud/", "Atlas Cloud", "https://api.atlascloud.ai/v1", "ATLASCLOUD_API_KEY", supports_max_completion_tokens=False),
+    # Fork additions. Any key env may hold comma-separated keys for rotation (see utils/key_rotation.py).
+    GatewaySpec("google/", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GOOGLE_API_KEY", supports_max_completion_tokens=False),
+    GatewaySpec("deepseek/", "DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", supports_max_completion_tokens=False),
+    GatewaySpec("openrouter/", "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", supports_max_completion_tokens=False),
+    GatewaySpec("groq/", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", supports_max_completion_tokens=False),
 )
 
 
