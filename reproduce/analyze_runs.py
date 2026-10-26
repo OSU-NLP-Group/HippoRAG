@@ -46,13 +46,17 @@ def main():
     parser.add_argument("--split", default="reproduce/dataset/musique_split.json")
     args = parser.parse_args()
     base, new = load(args.base), load(args.new)
-    assert base.keys() == new.keys(), "runs cover different questions"
+    common = base.keys() & new.keys()
+    if common != base.keys() or common != new.keys():
+        print(f"comparing the {len(common)} questions both runs cover")
+    base, new = {i: base[i] for i in common}, {i: new[i] for i in common}
     split = json.load(open(args.split))
     groups = {"all": list(base)}
     for part in ("dev", "test"):
-        groups[part] = split[part]
+        groups[part] = [i for i in split[part] if i in common]
         for hop in (2, 3, 4):
-            groups[f"{part} {hop}-hop"] = [i for i in split[part] if i.startswith(f"{hop}hop")]
+            groups[f"{part} {hop}-hop"] = [i for i in groups[part] if i.startswith(f"{hop}hop")]
+    groups = {name: ids for name, ids in groups.items() if ids}
 
     print(f"{'group':<12}{'n':>5} | {'metric':<10}{'base':>7}{'new':>7}{'delta':>7}{'p':>7}")
     for name, ids in groups.items():

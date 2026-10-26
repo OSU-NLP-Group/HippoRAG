@@ -108,6 +108,12 @@ def parse_args():
     parser.add_argument("--index_only", default="false", help="Only build the index (embeddings, OpenIE, graph); skip retrieval and QA")
     parser.add_argument("--adopt_legacy_openie", default="false", help="Reuse a shipped openie_results_ner_<llm>.json that predates provenance tracking")
     parser.add_argument("--seed_balance_alpha", type=float, help="Passage share of the PPR reset mass (each seed type normalized first); default keeps the raw sum")
+    parser.add_argument("--rerank_model_name", help="Cross-encoder reranking the top --rerank_pool PPR passages (e.g. BAAI/bge-reranker-v2-m3)")
+    parser.add_argument("--rerank_pool", type=int, default=20, help="PPR passages scored by the cross-encoder")
+    parser.add_argument("--rerank_weight", type=float, default=1.0, help="RRF weight of the cross-encoder rank")
+    parser.add_argument("--damping", type=float, default=0.5, help="PPR damping factor")
+    parser.add_argument("--part", choices=["dev", "test"], help="Only run the questions of this part of <dataset>_split.json")
+    parser.add_argument("--tag", default="", help="Suffix for the per-question file so variants do not overwrite the baseline")
     parser.add_argument("--save_dir", default="outputs", help="Output directory prefix; custom values retain the legacy _<dataset> suffix")
     return parser.parse_args()
 
@@ -121,6 +127,10 @@ def load_dataset(args):
         corpus = json.load(file)
     with open(dataset_dir / f"{args.dataset}.json", encoding="utf-8") as file:
         samples = json.load(file)
+    if args.part:
+        with open(dataset_dir / f"{args.dataset}_split.json", encoding="utf-8") as file:
+            part_ids = set(json.load(file)[args.part])
+        samples = [sample for sample in samples if sample["id"] in part_ids]
 
     docs = [f"{doc['title']}\n{doc['text']}" for doc in corpus]
     queries = [sample["question"] for sample in samples]
@@ -159,6 +169,10 @@ def build_config(args, save_dir) -> BaseConfig:
         embedding_batch_size=args.embedding_batch_size,
         openie_mode=args.openie_mode,
         seed_balance_alpha=args.seed_balance_alpha,
+        rerank_model_name=args.rerank_model_name,
+        rerank_pool=args.rerank_pool,
+        rerank_weight=args.rerank_weight,
+        damping=args.damping,
     )
 
 
@@ -229,7 +243,7 @@ def write_per_question(save_dir, args, samples, solutions, responses, metadata) 
     _, em_rows = QAExactMatch().calculate_metric_scores(gold_answers=golds, predicted_answers=answers)
     _, f1_rows = QAF1Score().calculate_metric_scores(gold_answers=golds, predicted_answers=answers)
     llm = (args.qa_llm_name or args.llm_name).replace("/", "_")
-    path = os.path.join(save_dir, f"per_question_{args.rag_type}_{llm}.jsonl")
+    path = os.path.join(save_dir, f"per_question_{args.rag_type}_{llm}{args.tag}.jsonl")
     fallbacks = 0
     with open(path, "w", encoding="utf-8") as file:
         for idx, (sample, solution) in enumerate(zip(samples, solutions)):
