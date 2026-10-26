@@ -2,6 +2,7 @@ import argparse
 import json
 import logging
 import os
+import pickle
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,7 @@ from src.hipporag.HippoRAG import HippoRAG
 from src.hipporag.StandardRAG import StandardRAG
 from src.hipporag.llm import _get_llm_class
 from src.hipporag.llm.gateways import find_gateway
+from src.hipporag.evaluation.qa_eval import QAExactMatch, QAF1Score
 from src.hipporag.utils.config_utils import BaseConfig
 from src.hipporag.utils.misc_utils import string_to_bool
 
@@ -187,7 +189,54 @@ def main():
                     rag.rerank_filter.default_gen_kwargs = {"max_new_tokens": 4096}
             else:
                 rag.llm_model = online_llm
-        rag.rag_qa(queries=queries, gold_docs=gold_docs, gold_answers=gold_answers)
+        # Reuse saved query embeddings so retrieval is identical across runs and variants (the API is not bit-stable).
+        qemb_path = PROJECT_ROOT / "outputs" / "query_embeddings" / f"{args.dataset}_{config.embedding_model_name.replace('/', '_')}.pkl"
+        if not rag.ready_to_retrieve:
+            rag.prepare_retrieval_objects()
+        if qemb_path.exists():
+            with open(qemb_path, "rb") as file:
+                saved = pickle.load(file)
+            for kind in rag.query_to_embedding:
+                rag.query_to_embedding[kind].update(saved.get(kind, {}))
+        solutions, responses, metadata, *_ = rag.rag_qa(queries=queries, gold_docs=gold_docs, gold_answers=gold_answers)
+        qemb_path.parent.mkdir(parents=True, exist_ok=True)
+        saved = pickle.load(open(qemb_path, "rb")) if qemb_path.exists() else {}
+        with open(qemb_path, "wb") as file:
+            pickle.dump({kind: {**saved.get(kind, {}), **rag.query_to_embedding[kind]} for kind in set(saved) | set(rag.query_to_embedding)}, file)
+        write_per_question(config.save_dir, args, samples, solutions, responses, metadata)
+
+
+def write_per_question(save_dir, args, samples, solutions, responses, metadata) -> None:
+    """One JSONL row per question so runs can be split by hop/dev-test and compared pairwise."""
+    answers = [solution.answer or "" for solution in solutions]
+    golds = [solution.gold_answers or [] for solution in solutions]
+    _, em_rows = QAExactMatch().calculate_metric_scores(gold_answers=golds, predicted_answers=answers)
+    _, f1_rows = QAF1Score().calculate_metric_scores(gold_answers=golds, predicted_answers=answers)
+    llm = (args.qa_llm_name or args.llm_name).replace("/", "_")
+    path = os.path.join(save_dir, f"per_question_{args.rag_type}_{llm}.jsonl")
+    fallbacks = 0
+    with open(path, "w", encoding="utf-8") as file:
+        for idx, (sample, solution) in enumerate(zip(samples, solutions)):
+            gold_docs = solution.gold_docs or []
+            seeds = solution.graph_seeds if args.rag_type == "hipporag" else None
+            fallbacks += seeds == []
+            file.write(json.dumps({
+                "id": sample.get("id", sample.get("_id", idx)),
+                "question": solution.question,
+                "answer": solution.answer,
+                "gold_answers": solution.gold_answers,
+                "em": em_rows[idx]["ExactMatch"],
+                "f1": f1_rows[idx]["F1"],
+                # 1-based rank of each gold passage in the retrieved list (None = not in top retrieval_top_k).
+                "gold_ranks": [solution.docs.index(doc) + 1 if doc in solution.docs else None for doc in gold_docs],
+                "dense_fallback": seeds == [] if seeds is not None else None,
+                "filtered_facts": [list(fact) for fact in seeds] if seeds else seeds,
+                "qa_reply": responses[idx],
+                "qa_metadata": metadata[idx],
+            }, ensure_ascii=False, default=str) + "\n")
+    logging.info("Per-question results: %s", path)
+    if args.rag_type == "hipporag":
+        logging.info("Dense fallback (empty triple filter): %d/%d questions", fallbacks, len(solutions))
 
 
 if __name__ == "__main__":

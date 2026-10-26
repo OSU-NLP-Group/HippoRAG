@@ -2175,7 +2175,7 @@ class HippoRAG:
             
         except Exception as e:
             logger.error(f"Error in rerank_facts: {str(e)}")
-            return [], [], {'facts_before_rerank': [], 'facts_after_rerank': [], 'error': str(e)}
+            raise
     
     def run_ppr(self,
                 reset_prob: np.ndarray,
