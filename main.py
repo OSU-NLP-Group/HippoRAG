@@ -12,6 +12,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 from src.hipporag.HippoRAG import HippoRAG
 from src.hipporag.StandardRAG import StandardRAG
+from src.hipporag.llm import _get_llm_class
 from src.hipporag.llm.gateways import find_gateway
 from src.hipporag.utils.config_utils import BaseConfig
 from src.hipporag.utils.misc_utils import string_to_bool
@@ -89,6 +90,7 @@ def parse_args():
     parser.add_argument("--embedding_base_url", help="OpenAI-compatible embedding base URL")
     parser.add_argument("--embedding_api_key_env", help="Env var holding the embedding key(s); comma-separated keys rotate")
     parser.add_argument("--llm_name", default="gpt-4o-mini", help="LLM model name")
+    parser.add_argument("--qa_llm_name", help="LLM for the online phase (triple filter and QA); --llm_name stays the OpenIE/index identity")
     parser.add_argument("--embedding_name", default="text-embedding-3-large", help="Embedding model name")
     parser.add_argument("--embedding_provider", choices=["openai", "transformers", "vllm", "gritlm", "nvembed", "contriever", "cohere"], help="Explicit embedding provider; otherwise inferred from the model name")
     parser.add_argument("--azure_endpoint", help="Azure OpenAI resource endpoint")
@@ -160,6 +162,16 @@ def main():
         rag.index(docs)
         if string_to_bool(args.index_only):
             return
+        if args.qa_llm_name:
+            # The index (dirs, OpenIE provenance) stays keyed to --llm_name; only the online calls switch model.
+            # Reasoning models (gpt-5.x, gpt-6.x, o-series) reject temperature=0, so let the API use its default.
+            reasoning = args.qa_llm_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+            online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, temperature=None if reasoning else config.temperature))
+            if args.rag_type == "hipporag":
+                rag.qa_llm = online_llm
+                rag.rerank_filter.llm_infer_fn = online_llm.infer
+            else:
+                rag.llm_model = online_llm
         rag.rag_qa(queries=queries, gold_docs=gold_docs, gold_answers=gold_answers)
 
 
