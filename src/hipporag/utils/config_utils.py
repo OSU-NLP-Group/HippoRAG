@@ -96,6 +96,30 @@ class BaseConfig:
         default=None,
         metadata={"help": "If set, PPR reset = alpha * normalized passage seeds + (1 - alpha) * normalized phrase seeds; None keeps the raw sum (passage_node_weight)."}
     )
+    rerank_model_name: Optional[str] = field(
+        default=None,
+        metadata={"help": "Hugging Face cross-encoder (e.g. BAAI/bge-reranker-v2-m3) that reranks the top rerank_pool PPR passages; None disables it."}
+    )
+    rerank_pool: int = field(
+        default=20,
+        metadata={"help": "Number of top PPR passages scored by the cross-encoder."}
+    )
+    rerank_weight: float = field(
+        default=1.0,
+        metadata={"help": "RRF weight of the cross-encoder rank: 1/(60+rank_ppr) + w/(60+rank_ce). 0 keeps PPR order; large w approaches pure cross-encoder order."}
+    )
+    coverage_seed_bonus: float = field(
+        default=0.0,
+        metadata={"help": "Greedy top-qa_top_k selection from the top coverage_pool PPR passages: bonus per seed entity not yet covered. 0 with coverage_link_bonus 0 keeps PPR order."}
+    )
+    coverage_link_bonus: float = field(
+        default=0.0,
+        metadata={"help": "Bonus for a passage sharing a non-seed entity with an already selected passage (a possible next hop)."}
+    )
+    coverage_pool: int = field(
+        default=20,
+        metadata={"help": "Number of top PPR passages the coverage selection picks from."}
+    )
     save_openie: bool = field(
         default=True,
         metadata={"help": "If set to True, writes an additional human-readable OpenIE export. Canonical provenance required for incremental indexing is always persisted."}
@@ -388,6 +412,10 @@ class BaseConfig:
             raise ValueError("max_qa_steps must be at least 1.")
         if self.passage_node_weight < 0:
             raise ValueError("passage_node_weight cannot be negative.")
+        if self.rerank_pool < 1 or self.rerank_weight < 0:
+            raise ValueError("rerank_pool must be at least 1 and rerank_weight non-negative.")
+        if self.coverage_seed_bonus < 0 or self.coverage_link_bonus < 0 or self.coverage_pool < 1:
+            raise ValueError("coverage bonuses must be non-negative and coverage_pool at least 1.")
         if self.seed_balance_alpha is not None and not 0 <= self.seed_balance_alpha <= 1:
             raise ValueError("seed_balance_alpha must be between 0 and 1.")
         if not 0 < self.damping < 1:

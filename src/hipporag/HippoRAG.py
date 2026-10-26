@@ -769,6 +769,10 @@ class HippoRAG:
                                                                                          top_k_facts=top_k_facts,
                                                                                          top_k_fact_indices=top_k_fact_indices,
                                                                                          passage_node_weight=self.global_config.passage_node_weight)
+                if self.global_config.rerank_model_name:
+                    sorted_doc_ids, sorted_doc_scores = self.rerank_passages(query, sorted_doc_ids)
+                if self.global_config.coverage_seed_bonus or self.global_config.coverage_link_bonus:
+                    sorted_doc_ids, sorted_doc_scores = self.select_by_coverage(sorted_doc_ids, sorted_doc_scores, top_k_facts)
 
             result = self._build_retrieval_result(query, sorted_doc_ids, sorted_doc_scores, num_to_retrieve, top_k_facts)
             retrieval_results.append(QuerySolution(question=result.query, docs=result.docs, doc_scores=result.scores,
@@ -1816,6 +1820,7 @@ class HippoRAG:
             self.ent_node_to_chunk_ids = {}
             self.add_fact_edges(self.passage_node_keys, chunk_triples)
 
+        self._chunk_entities = None
         self.ready_to_retrieve = True
 
     def get_query_embeddings(self, queries: List[str] | List[QuerySolution]):
@@ -2177,6 +2182,63 @@ class HippoRAG:
             logger.error(f"Error in rerank_facts: {str(e)}")
             raise
     
+    def rerank_passages(self, query: str, sorted_doc_ids: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Fuse PPR and cross-encoder ranks of the top rerank_pool passages by weighted RRF; the rest keep PPR order after them."""
+        cfg = self.global_config
+        if getattr(self, "_cross_encoder", None) is None or self._cross_encoder[0] != cfg.rerank_model_name:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = AutoModelForSequenceClassification.from_pretrained(
+                cfg.rerank_model_name, torch_dtype=torch.float16 if device == "cuda" else torch.float32).to(device).eval()
+            self._cross_encoder = (cfg.rerank_model_name, AutoTokenizer.from_pretrained(cfg.rerank_model_name), model, {})
+        _, tokenizer, model, memo = self._cross_encoder
+        pool = sorted_doc_ids[:cfg.rerank_pool].tolist()
+        todo = [doc_id for doc_id in pool if (query, doc_id) not in memo]
+        if todo:
+            import torch
+            passages = [self.chunk_embedding_store.get_row(self.passage_node_keys[doc_id])["content"] for doc_id in todo]
+            with torch.no_grad():
+                inputs = tokenizer([query] * len(todo), passages, padding=True, truncation=True, max_length=512,
+                                   return_tensors="pt").to(model.device)
+                logits = model(**inputs).logits.view(-1).float().cpu().numpy()
+            memo.update({(query, doc_id): float(score) for doc_id, score in zip(todo, logits)})
+        ce_rank = {doc_id: rank for rank, doc_id in enumerate(sorted(pool, key=lambda d: -memo[(query, d)]), start=1)}
+        fused = {doc_id: 1 / (60 + rank) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for rank, doc_id in enumerate(pool, start=1)}
+        order = sorted(pool, key=lambda d: -fused[d])
+        rest = sorted_doc_ids[len(pool):]
+        return np.concatenate([np.asarray(order, dtype=sorted_doc_ids.dtype), rest]), \
+            np.concatenate([[fused[d] for d in order], np.zeros(len(rest))])
+
+    def select_by_coverage(self, sorted_doc_ids: np.ndarray, sorted_doc_scores: np.ndarray,
+                           top_k_facts: List[Tuple]) -> Tuple[np.ndarray, np.ndarray]:
+        """Greedily move qa_top_k passages from the top coverage_pool to the front.
+
+        Gain = PPR score (min-max over the pool) + coverage_seed_bonus per seed entity no picked passage has yet
+        + coverage_link_bonus if the passage shares a non-seed entity with a picked one (a possible next hop).
+        """
+        cfg = self.global_config
+        if getattr(self, "_chunk_entities", None) is None:
+            self._chunk_entities = {}
+            for ent_key, chunk_keys in self.ent_node_to_chunk_ids.items():
+                for chunk_key in chunk_keys:
+                    self._chunk_entities.setdefault(chunk_key, set()).add(ent_key)
+        pool = sorted_doc_ids[:cfg.coverage_pool].tolist()
+        base = min_max_normalize(sorted_doc_scores[:len(pool)])
+        ents = [self._chunk_entities.get(self.passage_node_keys[doc_id], set()) for doc_id in pool]
+        seeds = {compute_mdhash_id(content=f[i].lower(), prefix="entity-") for f in top_k_facts for i in (0, 2)}
+        picked, covered, bridges = [], set(), set()
+        while len(picked) < min(cfg.qa_top_k, len(pool)):
+            gains = [-np.inf if j in picked else
+                     base[j] + cfg.coverage_seed_bonus * len((ents[j] & seeds) - covered) + cfg.coverage_link_bonus * bool(ents[j] & bridges)
+                     for j in range(len(pool))]
+            best = int(np.argmax(gains))
+            picked.append(best)
+            covered |= ents[best] & seeds
+            bridges |= ents[best] - seeds
+        order = picked + [j for j in range(len(sorted_doc_ids)) if j not in picked]
+        return sorted_doc_ids[order], sorted_doc_scores[order]
+
     @staticmethod
     def mix_seed_weights(phrase_weights: np.ndarray, passage_weights: np.ndarray, alpha: Optional[float]) -> np.ndarray:
         """PPR is linear in its (normalized) reset vector, so this equals alpha * PPR(passage seeds) + (1 - alpha) * PPR(phrase seeds)."""

@@ -655,6 +655,26 @@ class RegressionTest(unittest.TestCase):
         np.testing.assert_allclose(mixed, 0.3 * scores(passage) + 0.7 * scores(phrase))
         np.testing.assert_array_equal(HippoRAG.mix_seed_weights(phrase, passage, None), phrase + passage)
 
+    def test_coverage_selection_prefers_uncovered_seed_entities(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        rag.global_config = BaseConfig(qa_top_k=2, coverage_pool=3, coverage_seed_bonus=1.0)
+        a, b = compute_mdhash_id("a", prefix="entity-"), compute_mdhash_id("b", prefix="entity-")
+        rag.passage_node_keys = ["p0", "p1", "p2"]
+        rag.ent_node_to_chunk_ids = {a: {"p0", "p1"}, b: {"p2"}}
+        ids, scores = rag.select_by_coverage(np.asarray([0, 1, 2]), np.asarray([0.9, 0.8, 0.5]), [("a", "r", "b")])
+        self.assertEqual(ids.tolist(), [0, 2, 1])
+        self.assertEqual(scores.tolist(), [0.9, 0.5, 0.8])
+
+    def test_rerank_rrf_weight_moves_between_ppr_and_cross_encoder_order(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        memo = {("q", 0): 0.1, ("q", 1): 0.2, ("q", 2): 0.9}
+        rag._cross_encoder = ("ce", None, None, memo)
+        for weight, expected in ((0.0, [0, 1, 2, 3]), (100.0, [2, 1, 0, 3])):
+            rag.global_config = BaseConfig(rerank_model_name="ce", rerank_pool=3, rerank_weight=weight)
+            ids, scores = rag.rerank_passages("q", np.asarray([0, 1, 2, 3]))
+            self.assertEqual(ids.tolist(), expected)
+            self.assertEqual(scores[-1], 0.0)
+
     def test_zero_linking_top_k_skips_reranking(self):
         rag = HippoRAG.__new__(HippoRAG)
         rag.global_config = BaseConfig(linking_top_k=0)
