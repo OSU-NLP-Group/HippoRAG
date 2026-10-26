@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 class StandardRAG:
     # Same cross-encoder + RRF rerank as HippoRAG, applied to the dense ranking (dense + reranker ablation).
     rerank_passages = HippoRAG.rerank_passages
+    bm25_search = HippoRAG.bm25_search
 
 
     def __enter__(self):

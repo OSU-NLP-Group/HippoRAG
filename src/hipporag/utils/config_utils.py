@@ -108,6 +108,18 @@ class BaseConfig:
         default=1.0,
         metadata={"help": "RRF weight of the cross-encoder rank: 1/(60+rank_ppr) + w/(60+rank_ce). 0 keeps PPR order; large w approaches pure cross-encoder order."}
     )
+    bm25_top_k: int = field(
+        default=0,
+        metadata={"help": "Add the top-k BM25 passages to the cross-encoder pool (needs rerank_model_name); 0 disables."}
+    )
+    reseed_top_passages: int = field(
+        default=0,
+        metadata={"help": "Second PPR pass seeded with entities of the top-m passages of the first pass (rarer entities weigh more); 0 disables."}
+    )
+    reseed_weight: float = field(
+        default=0.5,
+        metadata={"help": "Seed mass given to the new entities, as a fraction of the first-pass phrase seed mass."}
+    )
     coverage_seed_bonus: float = field(
         default=0.0,
         metadata={"help": "Greedy top-qa_top_k selection from the top coverage_pool PPR passages: bonus per seed entity not yet covered. 0 with coverage_link_bonus 0 keeps PPR order."}
@@ -414,6 +426,10 @@ class BaseConfig:
             raise ValueError("passage_node_weight cannot be negative.")
         if self.rerank_pool < 1 or self.rerank_weight < 0:
             raise ValueError("rerank_pool must be at least 1 and rerank_weight non-negative.")
+        if self.bm25_top_k < 0:
+            raise ValueError("bm25_top_k must be non-negative.")
+        if self.reseed_top_passages < 0 or self.reseed_weight < 0:
+            raise ValueError("reseed_top_passages and reseed_weight must be non-negative.")
         if self.coverage_seed_bonus < 0 or self.coverage_link_bonus < 0 or self.coverage_pool < 1:
             raise ValueError("coverage bonuses must be non-negative and coverage_pool at least 1.")
         if self.seed_balance_alpha is not None and not 0 <= self.seed_balance_alpha <= 1:

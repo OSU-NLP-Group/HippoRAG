@@ -8,6 +8,7 @@ import numpy as np
 from tqdm import tqdm
 import igraph as ig
 import re
+from collections import Counter
 import time
 from filelock import FileLock
 
@@ -763,14 +764,18 @@ class HippoRAG:
                 logger.info('No facts found after reranking, return DPR results')
                 sorted_doc_ids, sorted_doc_scores = self.dense_passage_retrieval(query)
             else:
-                sorted_doc_ids, sorted_doc_scores = self.graph_search_with_fact_entities(query=query,
-                                                                                         link_top_k=self.global_config.linking_top_k,
-                                                                                         query_fact_scores=query_fact_scores,
-                                                                                         top_k_facts=top_k_facts,
-                                                                                         top_k_fact_indices=top_k_fact_indices,
-                                                                                         passage_node_weight=self.global_config.passage_node_weight)
-                if self.global_config.rerank_model_name:
-                    sorted_doc_ids, sorted_doc_scores = self.rerank_passages(query, sorted_doc_ids)
+                extra_seeds = None
+                for _ in range(2 if self.global_config.reseed_top_passages else 1):
+                    sorted_doc_ids, sorted_doc_scores = self.graph_search_with_fact_entities(query=query,
+                                                                                             link_top_k=self.global_config.linking_top_k,
+                                                                                             query_fact_scores=query_fact_scores,
+                                                                                             top_k_facts=top_k_facts,
+                                                                                             top_k_fact_indices=top_k_fact_indices,
+                                                                                             passage_node_weight=self.global_config.passage_node_weight,
+                                                                                             extra_seeds=extra_seeds)
+                    if self.global_config.rerank_model_name:
+                        sorted_doc_ids, sorted_doc_scores = self.rerank_passages(query, sorted_doc_ids)
+                    extra_seeds = self.entities_of_passages(sorted_doc_ids[:self.global_config.reseed_top_passages])
                 if self.global_config.coverage_seed_bonus or self.global_config.coverage_link_bonus:
                     sorted_doc_ids, sorted_doc_scores = self.select_by_coverage(sorted_doc_ids, sorted_doc_scores, top_k_facts)
 
@@ -2018,7 +2023,8 @@ class HippoRAG:
                                         query_fact_scores: np.ndarray,
                                         top_k_facts: List[Tuple],
                                         top_k_fact_indices: List[str],
-                                        passage_node_weight: float = 0.05) -> Tuple[np.ndarray, np.ndarray]:
+                                        passage_node_weight: float = 0.05,
+                                        extra_seeds: Optional[Dict[int, float]] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Computes document scores based on fact-based similarity and relevance using personalized
         PageRank (PPR) and dense retrieval models. This function combines the signal from the relevant
@@ -2093,6 +2099,13 @@ class HippoRAG:
             phrase_weights, linking_score_map = self.get_top_k_weights(link_top_k,
                                                                            phrase_weights,
                                                                            linking_score_map)  # at this stage, the length of linking_scope_map is determined by link_top_k
+
+        if extra_seeds:
+            # Second pass: add reseed_weight * (current phrase mass) spread over entities that are not seeds yet.
+            new = {idx: w for idx, w in extra_seeds.items() if phrase_weights[idx] == 0}
+            mass, total = phrase_weights.sum(), sum(new.values())
+            for idx, w in new.items():
+                phrase_weights[idx] += self.global_config.reseed_weight * mass * w / total
 
         #Get passage scores according to chosen dense retrieval model
         dpr_sorted_doc_ids, dpr_sorted_doc_scores = self.dense_passage_retrieval(query)
@@ -2194,6 +2207,8 @@ class HippoRAG:
             self._cross_encoder = (cfg.rerank_model_name, AutoTokenizer.from_pretrained(cfg.rerank_model_name), model, {})
         _, tokenizer, model, memo = self._cross_encoder
         pool = sorted_doc_ids[:cfg.rerank_pool].tolist()
+        if cfg.bm25_top_k:
+            pool += [doc_id for doc_id in self.bm25_search(query, cfg.bm25_top_k) if doc_id not in pool]
         todo = [doc_id for doc_id in pool if (query, doc_id) not in memo]
         if todo:
             import torch
@@ -2204,11 +2219,47 @@ class HippoRAG:
                 logits = model(**inputs).logits.view(-1).float().cpu().numpy()
             memo.update({(query, doc_id): float(score) for doc_id, score in zip(todo, logits)})
         ce_rank = {doc_id: rank for rank, doc_id in enumerate(sorted(pool, key=lambda d: -memo[(query, d)]), start=1)}
-        fused = {doc_id: 1 / (60 + rank) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for rank, doc_id in enumerate(pool, start=1)}
+        ppr_rank = np.empty(len(sorted_doc_ids), dtype=int)
+        ppr_rank[sorted_doc_ids] = np.arange(1, len(sorted_doc_ids) + 1)
+        fused = {doc_id: 1 / (60 + ppr_rank[doc_id]) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for doc_id in pool}
         order = sorted(pool, key=lambda d: -fused[d])
-        rest = sorted_doc_ids[len(pool):]
+        rest = sorted_doc_ids[~np.isin(sorted_doc_ids, order)]
         return np.concatenate([np.asarray(order, dtype=sorted_doc_ids.dtype), rest]), \
             np.concatenate([[fused[d] for d in order], np.zeros(len(rest))])
+
+    def bm25_search(self, query: str, top_k: int, k1: float = 1.5, b: float = 0.75) -> List[int]:
+        """Okapi BM25 over passage text (lowercased \\w+ tokens); returns passage indices, best first."""
+        if getattr(self, "_bm25", None) is None:
+            rows = self.chunk_embedding_store.get_rows(self.passage_node_keys)
+            docs = [re.findall(r"\w+", rows[key]["content"].lower()) for key in self.passage_node_keys]
+            postings = {}
+            for doc_id, tokens in enumerate(docs):
+                for term, tf in Counter(tokens).items():
+                    postings.setdefault(term, []).append((doc_id, tf))
+            lengths = np.asarray([len(tokens) for tokens in docs], dtype=float)
+            self._bm25 = (postings, lengths, lengths.mean())
+        postings, lengths, avg_len = self._bm25
+        scores = np.zeros(len(lengths))
+        for term in set(re.findall(r"\w+", query.lower())):
+            hits = postings.get(term, [])
+            idf = np.log(1 + (len(lengths) - len(hits) + 0.5) / (len(hits) + 0.5))
+            for doc_id, tf in hits:
+                scores[doc_id] += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * lengths[doc_id] / avg_len))
+        return np.argsort(-scores)[:top_k].tolist()
+
+    def entities_of_passages(self, doc_ids: np.ndarray) -> Dict[int, float]:
+        """Graph vertex of each entity in these passages, weighted 1/(number of passages containing it) like the first-pass seeds."""
+        if getattr(self, "_chunk_entities", None) is None:
+            self._chunk_entities = {}
+            for ent_key, chunk_keys in self.ent_node_to_chunk_ids.items():
+                for chunk_key in chunk_keys:
+                    self._chunk_entities.setdefault(chunk_key, set()).add(ent_key)
+        seeds = {}
+        for doc_id in doc_ids.tolist():
+            for ent_key in self._chunk_entities.get(self.passage_node_keys[doc_id], ()):
+                if ent_key in self.node_name_to_vertex_idx:
+                    seeds[self.node_name_to_vertex_idx[ent_key]] = 1 / len(self.ent_node_to_chunk_ids[ent_key])
+        return seeds
 
     def select_by_coverage(self, sorted_doc_ids: np.ndarray, sorted_doc_scores: np.ndarray,
                            top_k_facts: List[Tuple]) -> Tuple[np.ndarray, np.ndarray]:
@@ -2218,11 +2269,7 @@ class HippoRAG:
         + coverage_link_bonus if the passage shares a non-seed entity with a picked one (a possible next hop).
         """
         cfg = self.global_config
-        if getattr(self, "_chunk_entities", None) is None:
-            self._chunk_entities = {}
-            for ent_key, chunk_keys in self.ent_node_to_chunk_ids.items():
-                for chunk_key in chunk_keys:
-                    self._chunk_entities.setdefault(chunk_key, set()).add(ent_key)
+        self.entities_of_passages(np.asarray([], dtype=int))  # builds self._chunk_entities
         pool = sorted_doc_ids[:cfg.coverage_pool].tolist()
         base = min_max_normalize(sorted_doc_scores[:len(pool)])
         ents = [self._chunk_entities.get(self.passage_node_keys[doc_id], set()) for doc_id in pool]

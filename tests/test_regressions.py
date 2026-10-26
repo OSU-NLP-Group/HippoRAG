@@ -675,6 +675,20 @@ class RegressionTest(unittest.TestCase):
             self.assertEqual(ids.tolist(), expected)
             self.assertEqual(scores[-1], 0.0)
 
+    def test_reseed_entities_weigh_rare_entities_more(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        rag.passage_node_keys = ["p0", "p1"]
+        rag.ent_node_to_chunk_ids = {"entity-rare": {"p0"}, "entity-common": {"p0", "p1"}}
+        rag.node_name_to_vertex_idx = {"entity-rare": 3, "entity-common": 4}
+        self.assertEqual(rag.entities_of_passages(np.asarray([0])), {3: 1.0, 4: 0.5})
+
+    def test_bm25_ranks_exact_name_match_first(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        texts = {"p0": "The river flows north.", "p1": "Kaskaskia is a village in Illinois.", "p2": "A village by the river."}
+        rag.passage_node_keys = list(texts)
+        rag.chunk_embedding_store = type("Store", (), {"get_rows": lambda self, keys: {k: {"content": texts[k]} for k in keys}})()
+        self.assertEqual(rag.bm25_search("Where is Kaskaskia village?", 2), [1, 2])
+
     def test_zero_linking_top_k_skips_reranking(self):
         rag = HippoRAG.__new__(HippoRAG)
         rag.global_config = BaseConfig(linking_top_k=0)
