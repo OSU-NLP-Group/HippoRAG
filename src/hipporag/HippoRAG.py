@@ -1310,15 +1310,18 @@ class HippoRAG:
         if not query_node_keys or not entity_node_keys:
             return
 
-        query_entity_embs = self.entity_embedding_store.get_embeddings(query_node_keys)
         entity_embs = self.entity_embedding_store.get_embeddings(entity_node_keys)
+        # A full rebuild queries every node; reuse the matrix instead of holding a second copy in RAM.
+        query_entity_embs = entity_embs if query_node_keys == entity_node_keys else self.entity_embedding_store.get_embeddings(query_node_keys)
 
         # Here we build synonymy edges only between newly inserted phrase nodes and all phrase nodes in the storage to reduce cost for incremental graph updates
         query_node_key2knn_node_keys = retrieve_knn(query_ids=query_node_keys,
                                                     key_ids=entity_node_keys,
                                                     query_vecs=query_entity_embs,
                                                     key_vecs=entity_embs,
-                                                    k=self.global_config.synonymy_edge_topk,
+                                                    # The loop below keeps at most 100 neighbours besides the node itself, so
+                                                    # 101 gives the same edges; the default 2047 kept ~8 GB of unused lists on MuSiQue.
+                                                    k=min(self.global_config.synonymy_edge_topk, 101),
                                                     query_batch_size=self.global_config.synonymy_edge_query_batch_size,
                                                     key_batch_size=self.global_config.synonymy_edge_key_batch_size)
 

@@ -1,4 +1,5 @@
 from typing import List
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -21,11 +22,10 @@ def retrieve_knn(query_ids: List[str], key_ids: List[str], query_vecs, key_vecs,
 
     if len(key_vecs) == 0: return {}
 
-    query_vecs = torch.tensor(query_vecs, dtype=torch.float32)
-    query_vecs = torch.nn.functional.normalize(query_vecs, dim=1)
-
-    key_vecs = torch.tensor(key_vecs, dtype=torch.float32)
-    key_vecs = torch.nn.functional.normalize(key_vecs, dim=1)
+    same_vecs = query_vecs is key_vecs
+    key_vecs = torch.nn.functional.normalize(torch.as_tensor(np.asarray(key_vecs), dtype=torch.float32), dim=1)
+    query_vecs = key_vecs if same_vecs else torch.nn.functional.normalize(
+        torch.as_tensor(np.asarray(query_vecs), dtype=torch.float32), dim=1)
 
     results = {}
 
