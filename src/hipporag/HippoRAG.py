@@ -2219,9 +2219,9 @@ class HippoRAG:
                 logits = model(**inputs).logits.view(-1).float().cpu().numpy()
             memo.update({(query, doc_id): float(score) for doc_id, score in zip(todo, logits)})
         ce_rank = {doc_id: rank for rank, doc_id in enumerate(sorted(pool, key=lambda d: -memo[(query, d)]), start=1)}
-        ppr_rank = np.empty(len(sorted_doc_ids), dtype=int)
-        ppr_rank[sorted_doc_ids] = np.arange(1, len(sorted_doc_ids) + 1)
-        fused = {doc_id: 1 / (60 + ppr_rank[doc_id]) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for doc_id in pool}
+        # Rank by position in the candidate pool: BM25 extras rank right after the PPR top-rerank_pool instead of at
+        # their (often very low) PPR rank, which would keep them out of the top-5 whatever the cross-encoder says.
+        fused = {doc_id: 1 / (60 + rank) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for rank, doc_id in enumerate(pool, start=1)}
         order = sorted(pool, key=lambda d: -fused[d])
         rest = sorted_doc_ids[~np.isin(sorted_doc_ids, order)]
         return np.concatenate([np.asarray(order, dtype=sorted_doc_ids.dtype), rest]), \
