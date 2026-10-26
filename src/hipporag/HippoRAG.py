@@ -2102,7 +2102,7 @@ class HippoRAG:
             linking_score_map[passage_node_text] = passage_dpr_score * passage_node_weight
 
         #Combining phrase and passage scores into one array for PPR
-        node_weights = phrase_weights + passage_weights
+        node_weights = self.mix_seed_weights(phrase_weights, passage_weights, self.global_config.seed_balance_alpha)
 
         #Recording top 30 facts in linking_score_map
         if len(linking_score_map) > 30:
@@ -2177,6 +2177,16 @@ class HippoRAG:
             logger.error(f"Error in rerank_facts: {str(e)}")
             raise
     
+    @staticmethod
+    def mix_seed_weights(phrase_weights: np.ndarray, passage_weights: np.ndarray, alpha: Optional[float]) -> np.ndarray:
+        """PPR is linear in its (normalized) reset vector, so this equals alpha * PPR(passage seeds) + (1 - alpha) * PPR(phrase seeds)."""
+        if alpha is None:
+            return phrase_weights + passage_weights
+        phrase_mass, passage_mass = phrase_weights.sum(), passage_weights.sum()
+        if phrase_mass <= 0 or passage_mass <= 0:
+            return phrase_weights + passage_weights
+        return alpha * passage_weights / passage_mass + (1 - alpha) * phrase_weights / phrase_mass
+
     def run_ppr(self,
                 reset_prob: np.ndarray,
                 damping: float =0.5) -> Tuple[np.ndarray, np.ndarray]:

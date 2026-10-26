@@ -92,6 +92,10 @@ class BaseConfig:
         default=0.05,
         metadata={"help": "Multiplicative factor that modified the passage node weights in PPR."}
     )
+    seed_balance_alpha: Optional[float] = field(
+        default=None,
+        metadata={"help": "If set, PPR reset = alpha * normalized passage seeds + (1 - alpha) * normalized phrase seeds; None keeps the raw sum (passage_node_weight)."}
+    )
     save_openie: bool = field(
         default=True,
         metadata={"help": "If set to True, writes an additional human-readable OpenIE export. Canonical provenance required for incremental indexing is always persisted."}
@@ -384,6 +388,8 @@ class BaseConfig:
             raise ValueError("max_qa_steps must be at least 1.")
         if self.passage_node_weight < 0:
             raise ValueError("passage_node_weight cannot be negative.")
+        if self.seed_balance_alpha is not None and not 0 <= self.seed_balance_alpha <= 1:
+            raise ValueError("seed_balance_alpha must be between 0 and 1.")
         if not 0 < self.damping < 1:
             raise ValueError("damping must be strictly between 0 and 1.")
         if self.save_dir is None: # If save_dir not given

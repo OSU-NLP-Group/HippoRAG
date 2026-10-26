@@ -107,12 +107,12 @@ def parse_args():
     parser.add_argument("--openie_mode", choices=["online", "offline", "Transformers-offline"], default="online", help="OpenIE execution mode")
     parser.add_argument("--index_only", default="false", help="Only build the index (embeddings, OpenIE, graph); skip retrieval and QA")
     parser.add_argument("--adopt_legacy_openie", default="false", help="Reuse a shipped openie_results_ner_<llm>.json that predates provenance tracking")
+    parser.add_argument("--seed_balance_alpha", type=float, help="Passage share of the PPR reset mass (each seed type normalized first); default keeps the raw sum")
     parser.add_argument("--save_dir", default="outputs", help="Output directory prefix; custom values retain the legacy _<dataset> suffix")
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
+def load_dataset(args):
     if Path(args.dataset).name != args.dataset:
         raise ValueError("dataset must be a name, not a path")
     save_dir = str(PROJECT_ROOT / "outputs" / args.dataset) if args.save_dir == "outputs" else f"{args.save_dir}_{args.dataset}"
@@ -130,8 +130,11 @@ def main():
     except (ValueError, KeyError):
         logging.warning("Retrieval evaluation is disabled because supporting documents are unavailable")
         gold_docs = None
+    return save_dir, docs, samples, queries, gold_docs, gold_answers
 
-    config = BaseConfig(
+
+def build_config(args, save_dir) -> BaseConfig:
+    return BaseConfig(
         save_dir=save_dir,
         llm_base_url=args.llm_base_url or (None if find_gateway(args.llm_name) else "https://api.openai.com/v1"),
         llm_api_key_env=args.llm_api_key_env,
@@ -155,7 +158,53 @@ def main():
         qa_top_k=5,
         embedding_batch_size=args.embedding_batch_size,
         openie_mode=args.openie_mode,
+        seed_balance_alpha=args.seed_balance_alpha,
     )
+
+
+def setup_online(rag, args, config) -> Path:
+    """Switch the online LLM (--qa_llm_name) and reuse saved query embeddings."""
+    if args.qa_llm_name:
+        # The index (dirs, OpenIE provenance) stays keyed to --llm_name; only the online calls switch model.
+        # Reasoning models (gpt-5.x, gpt-6.x, o-series) reject temperature=0, so let the API use its default.
+        reasoning = args.qa_llm_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+        # Hidden reasoning tokens count against the output budget; 512/2048 left some replies empty.
+        online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, temperature=None if reasoning else config.temperature,
+                                            max_new_tokens=8192 if reasoning else config.max_new_tokens))
+        strict_infer = online_llm.infer
+
+        def tolerant_infer(*infer_args, **infer_kwargs):
+            # One empty reply should score 0, not abort a 1000-question run.
+            try:
+                return strict_infer(*infer_args, **infer_kwargs)
+            except ValueError as exc:
+                logging.warning("Empty LLM reply treated as no answer: %s", exc)
+                return "", {"error": str(exc)}, False
+
+        online_llm.infer = tolerant_infer
+        if args.rag_type == "hipporag":
+            rag.qa_llm = online_llm
+            rag.rerank_filter.llm_infer_fn = online_llm.infer
+            if reasoning:
+                rag.rerank_filter.default_gen_kwargs = {"max_new_tokens": 4096}
+        else:
+            rag.llm_model = online_llm
+    # Reuse saved query embeddings so retrieval is identical across runs and variants (the API is not bit-stable).
+    qemb_path = PROJECT_ROOT / "outputs" / "query_embeddings" / f"{args.dataset}_{config.embedding_model_name.replace('/', '_')}.pkl"
+    if not rag.ready_to_retrieve:
+        rag.prepare_retrieval_objects()
+    if qemb_path.exists():
+        with open(qemb_path, "rb") as file:
+            saved = pickle.load(file)
+        for kind in rag.query_to_embedding:
+            rag.query_to_embedding[kind].update(saved.get(kind, {}))
+    return qemb_path
+
+
+def main():
+    args = parse_args()
+    save_dir, docs, samples, queries, gold_docs, gold_answers = load_dataset(args)
+    config = build_config(args, save_dir)
     logging.basicConfig(level=logging.INFO)
     rag_class = HippoRAG if args.rag_type == "hipporag" else StandardRAG
     if string_to_bool(args.adopt_legacy_openie):
@@ -164,40 +213,7 @@ def main():
         rag.index(docs)
         if string_to_bool(args.index_only):
             return
-        if args.qa_llm_name:
-            # The index (dirs, OpenIE provenance) stays keyed to --llm_name; only the online calls switch model.
-            # Reasoning models (gpt-5.x, gpt-6.x, o-series) reject temperature=0, so let the API use its default.
-            reasoning = args.qa_llm_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
-            # Hidden reasoning tokens count against the output budget; 512/2048 left some replies empty.
-            online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, temperature=None if reasoning else config.temperature,
-                                                max_new_tokens=8192 if reasoning else config.max_new_tokens))
-            strict_infer = online_llm.infer
-
-            def tolerant_infer(*infer_args, **infer_kwargs):
-                # One empty reply should score 0, not abort a 1000-question run.
-                try:
-                    return strict_infer(*infer_args, **infer_kwargs)
-                except ValueError as exc:
-                    logging.warning("Empty LLM reply treated as no answer: %s", exc)
-                    return "", {"error": str(exc)}, False
-
-            online_llm.infer = tolerant_infer
-            if args.rag_type == "hipporag":
-                rag.qa_llm = online_llm
-                rag.rerank_filter.llm_infer_fn = online_llm.infer
-                if reasoning:
-                    rag.rerank_filter.default_gen_kwargs = {"max_new_tokens": 4096}
-            else:
-                rag.llm_model = online_llm
-        # Reuse saved query embeddings so retrieval is identical across runs and variants (the API is not bit-stable).
-        qemb_path = PROJECT_ROOT / "outputs" / "query_embeddings" / f"{args.dataset}_{config.embedding_model_name.replace('/', '_')}.pkl"
-        if not rag.ready_to_retrieve:
-            rag.prepare_retrieval_objects()
-        if qemb_path.exists():
-            with open(qemb_path, "rb") as file:
-                saved = pickle.load(file)
-            for kind in rag.query_to_embedding:
-                rag.query_to_embedding[kind].update(saved.get(kind, {}))
+        qemb_path = setup_online(rag, args, config)
         solutions, responses, metadata, *_ = rag.rag_qa(queries=queries, gold_docs=gold_docs, gold_answers=gold_answers)
         qemb_path.parent.mkdir(parents=True, exist_ok=True)
         saved = pickle.load(open(qemb_path, "rb")) if qemb_path.exists() else {}

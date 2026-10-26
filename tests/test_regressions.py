@@ -639,6 +639,22 @@ class RegressionTest(unittest.TestCase):
 
         self.assertGreater(passage_scores[0], 0.0)
 
+    def test_seed_balance_alpha_mixes_separate_ppr_runs(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        rag.graph = ig.Graph([(0, 1), (1, 2), (2, 3), (0, 3)])
+        rag.graph.es["weight"] = [1.0, 2.0, 1.0, 0.5]
+        rag.node_name_to_vertex_idx = {name: idx for idx, name in enumerate("abcd")}
+        rag.passage_node_idxs = [0, 2]
+        phrase, passage = np.asarray([0.0, 0.3, 0.0, 0.1]), np.asarray([0.02, 0.0, 0.05, 0.0])
+
+        def scores(reset):
+            ids, values = rag.run_ppr(reset, damping=0.5)
+            return values[np.argsort(ids)]
+
+        mixed = scores(HippoRAG.mix_seed_weights(phrase, passage, 0.3))
+        np.testing.assert_allclose(mixed, 0.3 * scores(passage) + 0.7 * scores(phrase))
+        np.testing.assert_array_equal(HippoRAG.mix_seed_weights(phrase, passage, None), phrase + passage)
+
     def test_zero_linking_top_k_skips_reranking(self):
         rag = HippoRAG.__new__(HippoRAG)
         rag.global_config = BaseConfig(linking_top_k=0)
