@@ -166,10 +166,25 @@ def main():
             # The index (dirs, OpenIE provenance) stays keyed to --llm_name; only the online calls switch model.
             # Reasoning models (gpt-5.x, gpt-6.x, o-series) reject temperature=0, so let the API use its default.
             reasoning = args.qa_llm_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
-            online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, temperature=None if reasoning else config.temperature))
+            # Hidden reasoning tokens count against the output budget; 512/2048 left some replies empty.
+            online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, temperature=None if reasoning else config.temperature,
+                                                max_new_tokens=8192 if reasoning else config.max_new_tokens))
+            strict_infer = online_llm.infer
+
+            def tolerant_infer(*infer_args, **infer_kwargs):
+                # One empty reply should score 0, not abort a 1000-question run.
+                try:
+                    return strict_infer(*infer_args, **infer_kwargs)
+                except ValueError as exc:
+                    logging.warning("Empty LLM reply treated as no answer: %s", exc)
+                    return "", {"error": str(exc)}, False
+
+            online_llm.infer = tolerant_infer
             if args.rag_type == "hipporag":
                 rag.qa_llm = online_llm
                 rag.rerank_filter.llm_infer_fn = online_llm.infer
+                if reasoning:
+                    rag.rerank_filter.default_gen_kwargs = {"max_new_tokens": 4096}
             else:
                 rag.llm_model = online_llm
         rag.rag_qa(queries=queries, gold_docs=gold_docs, gold_answers=gold_answers)

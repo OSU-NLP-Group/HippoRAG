@@ -53,7 +53,8 @@ class DSPyFilter:
 
     def parse_filter(self, response):
         sections = [(None, [])]
-        field_header_pattern = re.compile('\\[\\[ ## (\\w+) ## \\]\\]')
+        # Tolerate marker variants some models emit, e.g. "[[ ## completed ##]]" or "[[ ## completed ]]".
+        field_header_pattern = re.compile(r'\[\[\s*##\s*(\w+)\s*(?:##)?\s*\]\]')
         for line in response.splitlines():
             match = field_header_pattern.match(line.strip())
             if match:
@@ -68,7 +69,8 @@ class DSPyFilter:
                 try:
                     # fields[k] = parse_value(v, signature.output_fields[k].annotation) if _parse_values else v
                     try:
-                        parsed_value = json.loads(value)
+                        # raw_decode ignores trailing text, e.g. a malformed "[[ ## completed ##]]" marker some models emit.
+                        parsed_value = json.JSONDecoder().raw_decode(value.lstrip())[0]
                     except json.JSONDecodeError:
                         try:
                             parsed_value = ast.literal_eval(value)
