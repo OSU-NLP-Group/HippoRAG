@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main as runner  # noqa: E402
 from reproduce.analyze_runs import paired_bootstrap, recall_at  # noqa: E402
 from src.hipporag.HippoRAG import HippoRAG  # noqa: E402
+from src.hipporag.StandardRAG import StandardRAG  # noqa: E402
 
 
 def main():
@@ -37,22 +38,23 @@ def main():
     defaults = {f: getattr(config, f) for f in fields}
 
     ranks = {}
-    with HippoRAG(global_config=config) as rag:
+    with (HippoRAG if args.rag_type == "hipporag" else StandardRAG)(global_config=config) as rag:
         rag.index(docs)
         runner.setup_online(rag, args, config)
-        cached_infer = rag.rerank_filter.llm_infer_fn
+        if args.rag_type == "hipporag":
+            cached_infer = rag.rerank_filter.llm_infer_fn
 
-        def cache_only(*a, **k):
-            reply = cached_infer(*a, **k)
-            if not reply[2]:
-                raise RuntimeError("Filter LLM cache miss: this sweep must not pay for calls")
-            return reply
+            def cache_only(*a, **k):
+                reply = cached_infer(*a, **k)
+                if not reply[2]:
+                    raise RuntimeError("Filter LLM cache miss: this sweep must not pay for calls")
+                return reply
 
-        rag.rerank_filter.llm_infer_fn = cache_only
+            rag.rerank_filter.llm_infer_fn = cache_only
         for point in points:
             for field, value in (point or defaults).items():
                 setattr(rag.global_config, field, value)
-            solutions = rag.retrieve([queries[i] for i in picked])
+            solutions = rag.retrieve([queries[i] for i in picked], num_to_retrieve=config.retrieval_top_k)
             label = "base" if point is None else " ".join(f"{k}={v}" for k, v in point.items())
             ranks[label] = {samples[i]["id"]: [s.docs.index(d) + 1 if d in s.docs else None for d in gold_docs[i]]
                             for i, s in zip(picked, solutions)}
