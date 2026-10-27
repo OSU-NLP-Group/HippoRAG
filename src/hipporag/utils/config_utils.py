@@ -112,6 +112,14 @@ class BaseConfig:
         default=0,
         metadata={"help": "Add the top-k BM25 passages to the cross-encoder pool (needs rerank_model_name); 0 disables."}
     )
+    rerank_bridge_top: int = field(
+        default=0,
+        metadata={"help": "Also score each candidate with the question extended by each of the top-m reranked passages as bridge (max over m) and add a third RRF term; 0 disables."}
+    )
+    rerank_bridge_weight: float = field(
+        default=1.0,
+        metadata={"help": "RRF weight of the bridge-conditioned cross-encoder rank."}
+    )
     reseed_top_passages: int = field(
         default=0,
         metadata={"help": "Second PPR pass seeded with entities of the top-m passages of the first pass (rarer entities weigh more); 0 disables."}
@@ -426,6 +434,8 @@ class BaseConfig:
             raise ValueError("passage_node_weight cannot be negative.")
         if self.rerank_pool < 1 or self.rerank_weight < 0:
             raise ValueError("rerank_pool must be at least 1 and rerank_weight non-negative.")
+        if self.rerank_bridge_top < 0 or self.rerank_bridge_weight < 0:
+            raise ValueError("rerank_bridge_top and rerank_bridge_weight must be non-negative.")
         if self.bm25_top_k < 0:
             raise ValueError("bm25_top_k must be non-negative.")
         if self.reseed_top_passages < 0 or self.reseed_weight < 0:

@@ -2223,9 +2223,32 @@ class HippoRAG:
         # their (often very low) PPR rank, which would keep them out of the top-5 whatever the cross-encoder says.
         fused = {doc_id: 1 / (60 + rank) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for rank, doc_id in enumerate(pool, start=1)}
         order = sorted(pool, key=lambda d: -fused[d])
+        if cfg.rerank_bridge_top:
+            fused = self.add_bridge_scores(query, pool, order[:cfg.rerank_bridge_top], fused, memo)
+            order = sorted(pool, key=lambda d: -fused[d])
         rest = sorted_doc_ids[~np.isin(sorted_doc_ids, order)]
         return np.concatenate([np.asarray(order, dtype=sorted_doc_ids.dtype), rest]), \
             np.concatenate([[fused[d] for d in order], np.zeros(len(rest))])
+
+    def add_bridge_scores(self, query: str, pool: List[int], bridges: List[int], fused: Dict[int, float], memo: dict) -> Dict[int, float]:
+        """Add w/(60+rank) of the bridge-conditioned cross-encoder score: max over bridges b != d of CE(question + b, d).
+
+        A candidate that is itself the only bridge falls back to its question-only score (memo)."""
+        _, tokenizer, model, _ = self._cross_encoder
+        text = lambda d: self.chunk_embedding_store.get_row(self.passage_node_keys[d])["content"]
+        todo = [(b, d) for b in bridges for d in pool if b != d and (query, b, d) not in memo]
+        if todo:
+            import torch
+            with torch.no_grad():
+                for start in range(0, len(todo), 16):
+                    chunk = todo[start:start + 16]
+                    inputs = tokenizer([f"{query}\n{text(b)}" for b, _ in chunk], [text(d) for _, d in chunk], padding=True,
+                                       truncation=True, max_length=512, return_tensors="pt").to(model.device)
+                    logits = model(**inputs).logits.view(-1).float().cpu().numpy()
+                    memo.update({(query, b, d): float(score) for (b, d), score in zip(chunk, logits)})
+        score = {d: max((memo[(query, b, d)] for b in bridges if b != d), default=memo[(query, d)]) for d in pool}
+        rank = {d: r for r, d in enumerate(sorted(pool, key=lambda d: -score[d]), start=1)}
+        return {d: fused[d] + self.global_config.rerank_bridge_weight / (60 + rank[d]) for d in pool}
 
     def bm25_search(self, query: str, top_k: int, k1: float = 1.5, b: float = 0.75) -> List[int]:
         """Okapi BM25 over passage text (lowercased \\w+ tokens); returns passage indices, best first."""
