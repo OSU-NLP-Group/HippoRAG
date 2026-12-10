@@ -53,7 +53,8 @@ class DSPyFilter:
 
     def parse_filter(self, response):
         sections = [(None, [])]
-        field_header_pattern = re.compile('\\[\\[ ## (\\w+) ## \\]\\]')
+        # Tolerate marker variants some models emit, e.g. "[[ ## completed ##]]" or "[[ ## completed ]]".
+        field_header_pattern = re.compile(r'\[\[\s*##\s*(\w+)\s*(?:##)?\s*\]\]')
         for line in response.splitlines():
             match = field_header_pattern.match(line.strip())
             if match:
@@ -68,12 +69,18 @@ class DSPyFilter:
                 try:
                     # fields[k] = parse_value(v, signature.output_fields[k].annotation) if _parse_values else v
                     try:
-                        parsed_value = json.loads(value)
+                        # raw_decode ignores trailing text, e.g. a malformed "[[ ## completed ##]]" marker some models emit.
+                        parsed_value = json.JSONDecoder().raw_decode(value.lstrip())[0]
                     except json.JSONDecodeError:
                         try:
                             parsed_value = ast.literal_eval(value)
                         except (ValueError, SyntaxError):
-                            parsed_value = value
+                            # Some models drop the list's closing bracket: {"fact":[["a","b","c"]}.
+                            body = value.strip()
+                            try:
+                                parsed_value = json.loads(body[:body.rfind('}')] + ']}')
+                            except json.JSONDecodeError:
+                                parsed_value = value
                     parsed = TypeAdapter(Fact).validate_python(parsed_value).fact
                 except Exception as e:
                     print(
@@ -106,13 +113,10 @@ class DSPyFilter:
                candidate_indices: List[int],
                len_after_rerank: int =None) -> Tuple[List[int], List[Tuple], dict]:
         fact_before_filter = {"fact": [list(candidate_item) for candidate_item in candidate_items]}
-        try:
-            # prediction = self.program(question=query, fact_before_filter=json.dumps(fact_before_filter))
-            response = self.llm_call(query, json.dumps(fact_before_filter))
-            generated_facts = self.parse_filter(response)
-        except Exception as e:
-            print('exception', e)
-            generated_facts = []
+        # API errors propagate: swallowing them silently turned graph retrieval into dense retrieval.
+        # Unparseable replies still yield [] inside parse_filter.
+        response = self.llm_call(query, json.dumps(fact_before_filter))
+        generated_facts = self.parse_filter(response)
         result_indices = []
         for generated_fact in generated_facts:
             closest_matched_fact = difflib.get_close_matches(str(generated_fact), [str(i) for i in candidate_items], n=1, cutoff=0.0)[0]

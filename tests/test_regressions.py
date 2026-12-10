@@ -639,6 +639,56 @@ class RegressionTest(unittest.TestCase):
 
         self.assertGreater(passage_scores[0], 0.0)
 
+    def test_seed_balance_alpha_mixes_separate_ppr_runs(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        rag.graph = ig.Graph([(0, 1), (1, 2), (2, 3), (0, 3)])
+        rag.graph.es["weight"] = [1.0, 2.0, 1.0, 0.5]
+        rag.node_name_to_vertex_idx = {name: idx for idx, name in enumerate("abcd")}
+        rag.passage_node_idxs = [0, 2]
+        phrase, passage = np.asarray([0.0, 0.3, 0.0, 0.1]), np.asarray([0.02, 0.0, 0.05, 0.0])
+
+        def scores(reset):
+            ids, values = rag.run_ppr(reset, damping=0.5)
+            return values[np.argsort(ids)]
+
+        mixed = scores(HippoRAG.mix_seed_weights(phrase, passage, 0.3))
+        np.testing.assert_allclose(mixed, 0.3 * scores(passage) + 0.7 * scores(phrase))
+        np.testing.assert_array_equal(HippoRAG.mix_seed_weights(phrase, passage, None), phrase + passage)
+
+    def test_coverage_selection_prefers_uncovered_seed_entities(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        rag.global_config = BaseConfig(qa_top_k=2, coverage_pool=3, coverage_seed_bonus=1.0)
+        a, b = compute_mdhash_id("a", prefix="entity-"), compute_mdhash_id("b", prefix="entity-")
+        rag.passage_node_keys = ["p0", "p1", "p2"]
+        rag.ent_node_to_chunk_ids = {a: {"p0", "p1"}, b: {"p2"}}
+        ids, scores = rag.select_by_coverage(np.asarray([0, 1, 2]), np.asarray([0.9, 0.8, 0.5]), [("a", "r", "b")])
+        self.assertEqual(ids.tolist(), [0, 2, 1])
+        self.assertEqual(scores.tolist(), [0.9, 0.5, 0.8])
+
+    def test_rerank_rrf_weight_moves_between_ppr_and_cross_encoder_order(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        memo = {("q", 0): 0.1, ("q", 1): 0.2, ("q", 2): 0.9}
+        rag._cross_encoder = ("ce", None, None, memo)
+        for weight, expected in ((0.0, [0, 1, 2, 3]), (100.0, [2, 1, 0, 3])):
+            rag.global_config = BaseConfig(rerank_model_name="ce", rerank_pool=3, rerank_weight=weight)
+            ids, scores = rag.rerank_passages("q", np.asarray([0, 1, 2, 3]))
+            self.assertEqual(ids.tolist(), expected)
+            self.assertEqual(scores[-1], 0.0)
+
+    def test_reseed_entities_weigh_rare_entities_more(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        rag.passage_node_keys = ["p0", "p1"]
+        rag.ent_node_to_chunk_ids = {"entity-rare": {"p0"}, "entity-common": {"p0", "p1"}}
+        rag.node_name_to_vertex_idx = {"entity-rare": 3, "entity-common": 4}
+        self.assertEqual(rag.entities_of_passages(np.asarray([0])), {3: 1.0, 4: 0.5})
+
+    def test_bm25_ranks_exact_name_match_first(self):
+        rag = HippoRAG.__new__(HippoRAG)
+        texts = {"p0": "The river flows north.", "p1": "Kaskaskia is a village in Illinois.", "p2": "A village by the river."}
+        rag.passage_node_keys = list(texts)
+        rag.chunk_embedding_store = type("Store", (), {"get_rows": lambda self, keys: {k: {"content": texts[k]} for k in keys}})()
+        self.assertEqual(rag.bm25_search("Where is Kaskaskia village?", 2), [1, 2])
+
     def test_zero_linking_top_k_skips_reranking(self):
         rag = HippoRAG.__new__(HippoRAG)
         rag.global_config = BaseConfig(linking_top_k=0)
@@ -660,5 +710,16 @@ class RegressionTest(unittest.TestCase):
             self.assertIn("provenance", state)
 
 
+class PairedBootstrapTests(unittest.TestCase):
+    def test_two_sided(self):
+        from reproduce.analyze_runs import paired_bootstrap
+        rng = np.random.default_rng(1)
+        up = rng.normal(0.05, 1, 500)
+        self.assertAlmostEqual(paired_bootstrap(up)[1], paired_bootstrap(-up)[1])  # the sign of the effect must not change p
+        self.assertLess(paired_bootstrap(rng.normal(1, 1, 500))[1], 0.001)
+        self.assertGreater(paired_bootstrap(rng.normal(0, 1, 500))[1], 0.05)
+
+
 if __name__ == "__main__":
     unittest.main()
+

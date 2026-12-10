@@ -9,6 +9,7 @@ import time
 from .llm import _get_llm_class, BaseLLM
 from .embedding_model import _get_embedding_model_class, BaseEmbeddingModel
 from .embedding_store import get_embedding_store
+from .HippoRAG import HippoRAG
 from .evaluation.retrieval_eval import RetrievalRecall
 from .evaluation.qa_eval import QAExactMatch, QAF1Score
 from .prompts.linking import get_query_instruction
@@ -21,6 +22,11 @@ from .utils.state_utils import component_class_identity, embedding_index_identit
 logger = logging.getLogger(__name__)
 
 class StandardRAG:
+    # Same cross-encoder + RRF rerank as HippoRAG, applied to the dense ranking (dense + reranker ablation).
+    rerank_passages = HippoRAG.rerank_passages
+    llm_select = HippoRAG.llm_select
+    bm25_search = HippoRAG.bm25_search
+
 
     def __enter__(self):
         return self
@@ -261,6 +267,8 @@ class StandardRAG:
         for q_idx, query in tqdm(enumerate(queries), desc="Retrieving", total=len(queries)):
             logger.info('No facts found after reranking, return DPR results')
             sorted_doc_ids, sorted_doc_scores = self.dense_passage_retrieval(query)
+            if self.global_config.rerank_model_name:
+                sorted_doc_ids, sorted_doc_scores = self.rerank_passages(query, sorted_doc_ids)
 
             top_k_docs = [self.chunk_embedding_store.get_row(self.passage_node_keys[idx])["content"] for idx in
                           sorted_doc_ids[:num_to_retrieve]]

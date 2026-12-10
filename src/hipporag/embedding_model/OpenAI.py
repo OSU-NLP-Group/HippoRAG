@@ -5,6 +5,7 @@ from tqdm import tqdm
 from openai import AzureOpenAI, DefaultHttpxClient, OpenAI
 
 from ..utils.config_utils import BaseConfig
+from ..utils.key_rotation import KeyRotator, parse_api_keys
 from ..utils.logging_utils import get_logger
 from ..utils.openai_utils import resolve_azure_openai_settings, resolve_openai_api_key, validate_openai_base_url
 from .base import BaseEmbeddingModel, EmbeddingConfig
@@ -26,16 +27,22 @@ class OpenAIEmbeddingModel(BaseEmbeddingModel):
         self.last_usage = None
         self._instruction_warning_emitted = False
         self.request_model_name = self.embedding_model_name
+        self.key_rotator = None
         client = DefaultHttpxClient(timeout=self.global_config.embedding_request_timeout)
         try:
             if self.global_config.azure_embedding_endpoint is None:
                 base_url = validate_openai_base_url(self.global_config.embedding_base_url, "embeddings", "embedding_base_url")
-                self.client = OpenAI(
-                    api_key=resolve_openai_api_key(base_url, self.global_config.embedding_api_key_env, "embedding_api_key_env"),
-                    base_url=base_url,
-                    http_client=client,
-                    max_retries=self.global_config.max_retry_attempts,
-                )
+                api_key = resolve_openai_api_key(base_url, self.global_config.embedding_api_key_env, "embedding_api_key_env")
+                # Comma-separated keys enable rotation; extra keys get their own clients and KeyRotator retries.
+                api_keys = parse_api_keys(api_key) if api_key else [api_key]
+                retries = self.global_config.max_retry_attempts if len(api_keys) == 1 else 0
+                self.client = OpenAI(api_key=api_keys[0], base_url=base_url, http_client=client, max_retries=retries)
+                extra_clients = [
+                    OpenAI(api_key=key, base_url=base_url, max_retries=0, timeout=self.global_config.embedding_request_timeout)
+                    for key in api_keys[1:]
+                ]
+                if extra_clients:
+                    self.key_rotator = KeyRotator([self.client, *extra_clients], max_rounds=self.global_config.max_retry_attempts + 1)
             else:
                 settings = resolve_azure_openai_settings(
                     self.global_config.azure_embedding_endpoint,
@@ -78,7 +85,8 @@ class OpenAIEmbeddingModel(BaseEmbeddingModel):
         texts = [t if t != '' else ' ' for t in texts]
         self.last_usage = None
         try:
-            response = self.client.embeddings.create(input=texts, model=self.request_model_name, encoding_format="float")
+            create = lambda c: c.embeddings.create(input=texts, model=self.request_model_name, encoding_format="float")
+            response = self.key_rotator.call(create) if self.key_rotator else create(self.client)
         except Exception:
             self.last_usage = {"usage_unknown": True, "complete": False}
             raise
@@ -146,4 +154,7 @@ class OpenAIEmbeddingModel(BaseEmbeddingModel):
         return self._normalize_embeddings(results, normalize=kwargs.get("norm"))
 
     def close(self) -> None:
-        self.client.close()
+        if self.key_rotator:
+            self.key_rotator.close()
+        else:
+            self.client.close()
