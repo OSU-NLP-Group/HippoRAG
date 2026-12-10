@@ -183,8 +183,8 @@ class CacheOpenAI(BaseLLM):
         logger.debug(f"Calling OpenAI GPT API with:\n{params}")
 
         response = self.openai_client.chat.completions.create(**params)
-        if len(response.choices) != 1:
-            raise ValueError(f"HippoRAG expected exactly one OpenAI choice, received {len(response.choices)}.")
+        if len(response.choices or []) != 1:  # some OpenAI-compatible gateways return choices=None on a failed call
+            raise ValueError(f"HippoRAG expected exactly one OpenAI choice, received {len(response.choices or [])}.")
         choice = response.choices[0]
         response_message = choice.message.content
         if not isinstance(response_message, str) or not response_message:

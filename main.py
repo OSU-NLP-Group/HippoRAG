@@ -92,6 +92,9 @@ def parse_args():
     parser.add_argument("--embedding_base_url", help="OpenAI-compatible embedding base URL")
     parser.add_argument("--embedding_api_key_env", help="Env var holding the embedding key(s); comma-separated keys rotate")
     parser.add_argument("--llm_name", default="gpt-4o-mini", help="LLM model name")
+    parser.add_argument("--qa_max_new_tokens", type=int, help="Output cap of the online LLM (needed for models with hidden reasoning tokens that are not gpt-5/6/o-series, e.g. deepseek-v4.1: 8192)")
+    parser.add_argument("--qa_llm_base_url", help="Base URL of the online LLM only (--llm_base_url would also change the OpenIE identity of the index)")
+    parser.add_argument("--qa_llm_api_key_env", help="Env var holding the key(s) of the online LLM only")
     parser.add_argument("--qa_llm_name", help="LLM for the online phase (triple filter and QA); --llm_name stays the OpenIE/index identity")
     parser.add_argument("--embedding_name", default="text-embedding-3-large", help="Embedding model name")
     parser.add_argument("--embedding_provider", choices=["openai", "transformers", "vllm", "gritlm", "nvembed", "contriever", "cohere"], help="Explicit embedding provider; otherwise inferred from the model name")
@@ -111,7 +114,22 @@ def parse_args():
     parser.add_argument("--rerank_model_name", help="Cross-encoder reranking the top --rerank_pool PPR passages (e.g. BAAI/bge-reranker-v2-m3)")
     parser.add_argument("--rerank_pool", type=int, default=20, help="PPR passages scored by the cross-encoder")
     parser.add_argument("--rerank_weight", type=float, default=1.0, help="RRF weight of the cross-encoder rank")
+    parser.add_argument("--rerank_link_weight", type=float, default=0.0, help="RRF weight of the link-aware cross-encoder rank (question + linked filtered facts); 0 disables")
+    parser.add_argument("--rerank_link_facts", type=int, default=3, help="At most this many linked filtered facts per candidate")
+    parser.add_argument("--rerank_link_control", choices=["", "random", "query", "boost"], default="", help="Ablation: random facts, the same facts for every candidate, or a link boost without the cross-encoder")
+    parser.add_argument("--rerank_link_scale", choices=["", "fill", "max"], default="", help="Unlinked candidates: score with the first filtered facts too (fill), or take max(linked, plain) (max)")
+    parser.add_argument("--fact_filter", choices=["llm", "none", "ce"], default="llm", help="C1: llm filter (default), none (dense top facts), or ce (cross-encoder keeps 3 of the top-20 dense facts)")
+    parser.add_argument("--empty_filter_facts", type=int, default=0, help="M2: top unfiltered facts used when the filter keeps none; 0 keeps the dense fallback")
+    parser.add_argument("--rerank_chain_beam", type=int, default=0, help="Evidence-chain beam width (M3/M4); 0 disables")
+    parser.add_argument("--rerank_chain_depth", type=int, default=3, help="Maximum facts per chain")
+    parser.add_argument("--rerank_chain_n", type=int, default=1, help="Chains per candidate")
     parser.add_argument("--damping", type=float, default=0.5, help="PPR damping factor")
+    parser.add_argument("--ppr_edge_beta", type=float, default=0.0, help="Scale fact edges by (0.05 + query-fact score)^beta per query; 0 disables")
+    parser.add_argument("--qa_top_k", type=int, default=5, help="Passages given to the reader")
+    parser.add_argument("--qa_prompt", default="", help="QA prompt variant: rag_qa_<dataset>_<value> (e.g. short)")
+    parser.add_argument("--select_llm", choices=["qa", "index"], default="qa", help="LLM of the --select_top call: the online --qa_llm_name or the --llm_name (temperature 0)")
+    parser.add_argument("--select_with_facts", action="store_true", help="M5: show the filtered triples to the --select_top call")
+    parser.add_argument("--select_top", type=int, default=0, help="One LLM call picks --qa_top_k passages from the top --select_top reranked (<= --rerank_pool)")
     parser.add_argument("--part", choices=["dev", "test"], help="Only run the questions of this part of <dataset>_split.json")
     parser.add_argument("--tag", default="", help="Suffix for the per-question file so variants do not overwrite the baseline")
     parser.add_argument("--save_dir", default="outputs", help="Output directory prefix; custom values retain the legacy _<dataset> suffix")
@@ -165,14 +183,28 @@ def build_config(args, save_dir) -> BaseConfig:
         rerank_dspy_file_path=str(PROJECT_ROOT / "src" / "hipporag" / "prompts" / "dspy_prompts" / "filter_llama3.3-70B-Instruct.json"),
         retrieval_top_k=200,
         linking_top_k=5,
-        qa_top_k=5,
+        qa_top_k=args.qa_top_k,
+        qa_prompt=args.qa_prompt,
+        select_top=args.select_top,
+        select_llm=args.select_llm,
+        select_with_facts=args.select_with_facts,
         embedding_batch_size=args.embedding_batch_size,
         openie_mode=args.openie_mode,
         seed_balance_alpha=args.seed_balance_alpha,
         rerank_model_name=args.rerank_model_name,
         rerank_pool=args.rerank_pool,
         rerank_weight=args.rerank_weight,
+        rerank_link_weight=args.rerank_link_weight,
+        rerank_link_facts=args.rerank_link_facts,
+        rerank_link_control=args.rerank_link_control,
+        rerank_link_scale=args.rerank_link_scale,
+        empty_filter_facts=args.empty_filter_facts,
+        fact_filter=args.fact_filter,
+        rerank_chain_beam=args.rerank_chain_beam,
+        rerank_chain_depth=args.rerank_chain_depth,
+        rerank_chain_n=args.rerank_chain_n,
         damping=args.damping,
+        ppr_edge_beta=args.ppr_edge_beta,
     )
 
 
@@ -183,8 +215,9 @@ def setup_online(rag, args, config) -> Path:
         # Reasoning models (gpt-5.x, gpt-6.x, o-series) reject temperature=0, so let the API use its default.
         reasoning = args.qa_llm_name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
         # Hidden reasoning tokens count against the output budget; 512/2048 left some replies empty.
-        online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, temperature=None if reasoning else config.temperature,
-                                            max_new_tokens=8192 if reasoning else config.max_new_tokens))
+        online_llm = _get_llm_class(replace(config, llm_name=args.qa_llm_name, llm_base_url=args.qa_llm_base_url or config.llm_base_url,
+                                            llm_api_key_env=args.qa_llm_api_key_env or config.llm_api_key_env, temperature=None if reasoning else config.temperature,
+                                            max_new_tokens=args.qa_max_new_tokens or (8192 if reasoning else config.max_new_tokens)))
         strict_infer = online_llm.infer
 
         def tolerant_infer(*infer_args, **infer_kwargs):
@@ -199,7 +232,7 @@ def setup_online(rag, args, config) -> Path:
         if args.rag_type == "hipporag":
             rag.qa_llm = online_llm
             rag.rerank_filter.llm_infer_fn = online_llm.infer
-            if reasoning:
+            if reasoning or args.qa_max_new_tokens:
                 rag.rerank_filter.default_gen_kwargs = {"max_new_tokens": 4096}
         else:
             rag.llm_model = online_llm

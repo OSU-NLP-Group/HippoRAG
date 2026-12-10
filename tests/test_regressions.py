@@ -710,5 +710,16 @@ class RegressionTest(unittest.TestCase):
             self.assertIn("provenance", state)
 
 
+class PairedBootstrapTests(unittest.TestCase):
+    def test_two_sided(self):
+        from reproduce.analyze_runs import paired_bootstrap
+        rng = np.random.default_rng(1)
+        up = rng.normal(0.05, 1, 500)
+        self.assertAlmostEqual(paired_bootstrap(up)[1], paired_bootstrap(-up)[1])  # the sign of the effect must not change p
+        self.assertLess(paired_bootstrap(rng.normal(1, 1, 500))[1], 0.001)
+        self.assertGreater(paired_bootstrap(rng.normal(0, 1, 500))[1], 0.05)
+
+
 if __name__ == "__main__":
     unittest.main()
+

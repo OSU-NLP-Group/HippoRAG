@@ -19,13 +19,13 @@ def recall_at(row, k):
 
 
 def paired_bootstrap(diffs, n=10000, seed=0):
-    """Two-sided p-value for mean(diffs) != 0 (Berg-Kirkpatrick et al. 2012: count resamples with delta > 2*observed)."""
+    """Two-sided p-value for mean(diffs) != 0: share of resamples, centred on the observed mean, at least as far from 0 as it."""
     diffs = np.asarray(diffs, dtype=float)
     observed = diffs.mean()
     if observed == 0:
         return 0.0, 1.0
     means = diffs[np.random.default_rng(seed).integers(0, len(diffs), (n, len(diffs)))].mean(axis=1)
-    return observed, float(np.mean(np.sign(observed) * means > 2 * abs(observed)))
+    return observed, float(np.mean(np.abs(means - observed) >= abs(observed)))
 
 
 def summary(rows):

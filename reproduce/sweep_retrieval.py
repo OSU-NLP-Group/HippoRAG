@@ -23,6 +23,8 @@ def main():
     own.add_argument("--part", default="dev")
     own.add_argument("--grid", action="append", required=True, help="field=v1,v2 (BaseConfig field, values parsed as float/int)")
     own.add_argument("--base", default="outputs/musique/per_question_hipporag_gpt-6-luna.jsonl")
+    own.add_argument("--limit", type=int, help="Only the first N questions of the part (pilot runs)")
+    own.add_argument("--allow_llm", action="store_true", help="Let the triple filter call the LLM on cache misses (costs money); default aborts")
     own.add_argument("--name", required=True, help="output file stem under save_dir")
     sweep_args, rest = own.parse_known_args()
     sys.argv = [sys.argv[0], *rest]
@@ -32,8 +34,9 @@ def main():
 
     save_dir, docs, samples, queries, gold_docs, _ = runner.load_dataset(args)
     ids = set(json.load(open(runner.PROJECT_ROOT / "reproduce" / "dataset" / f"{args.dataset}_split.json"))[sweep_args.part])
-    picked = [i for i, s in enumerate(samples) if s["id"] in ids]
-    base = {row["id"]: row for row in map(json.loads, open(sweep_args.base))}
+    picked = [i for i, s in enumerate(samples) if s["id"] in ids][:sweep_args.limit]
+    ids = {samples[i]["id"] for i in picked}
+    base = {row["id"]: row for row in map(json.loads, open(sweep_args.base))} if Path(sweep_args.base).exists() else {}  # no stored run: skip the reproduction check
     config = runner.build_config(args, save_dir)
     defaults = {f: getattr(config, f) for f in fields}
 
@@ -41,7 +44,7 @@ def main():
     with (HippoRAG if args.rag_type == "hipporag" else StandardRAG)(global_config=config) as rag:
         rag.index(docs)
         runner.setup_online(rag, args, config)
-        if args.rag_type == "hipporag":
+        if args.rag_type == "hipporag" and not sweep_args.allow_llm:
             cached_infer = rag.rerank_filter.llm_infer_fn
 
             def cache_only(*a, **k):
@@ -56,13 +59,15 @@ def main():
                 setattr(rag.global_config, field, value)
             solutions = rag.retrieve([queries[i] for i in picked], num_to_retrieve=config.retrieval_top_k)
             label = "base" if point is None else " ".join(f"{k}={v}" for k, v in point.items())
+            print(f"{label}: selector tokens in/out so far {getattr(rag, 'select_usage', [0, 0])}", flush=True)
             ranks[label] = {samples[i]["id"]: [s.docs.index(d) + 1 if d in s.docs else None for d in gold_docs[i]]
                             for i, s in zip(picked, solutions)}
 
-    mismatch = [sid for sid, r in ranks["base"].items() if r != base[sid]["gold_ranks"]]
-    print(f"base reproduces stored gold_ranks: {len(ranks['base']) - len(mismatch)}/{len(ranks['base'])}")
+    mismatch = [sid for sid, r in ranks["base"].items() if sid in base and r != base[sid]["gold_ranks"]]
+    print(f"base reproduces stored gold_ranks: {sum(sid in base for sid in ranks['base']) - len(mismatch)}/{sum(sid in base for sid in ranks['base'])}")
     groups = {"all": sorted(ids), **{f"{h}-hop": sorted(i for i in ids if i.startswith(f"{h}hop")) for h in (2, 3, 4)}}
     groups["3+4-hop"] = groups["3-hop"] + groups["4-hop"]
+    groups = {name: gids for name, gids in groups.items() if gids}  # 2Wiki has no 3-hop group
     width = max(map(len, ranks))
     print(f"\n{'':<{width}} | " + " | ".join(f"{g:>17}" for g in groups) + "   (R@5, delta vs base, p)")
     for label, r in ranks.items():

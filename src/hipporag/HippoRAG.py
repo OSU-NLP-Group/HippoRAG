@@ -760,6 +760,11 @@ class HippoRAG:
 
             self.rerank_time += rerank_end - rerank_start
 
+            if len(top_k_facts) == 0 and self.global_config.empty_filter_facts:
+                # M2: the filter kept nothing; keep the graph path with the best unfiltered facts instead of dense-only retrieval
+                top_k_fact_indices = np.argsort(query_fact_scores)[::-1][:self.global_config.empty_filter_facts].tolist()
+                top_k_facts = rerank_log['facts_before_rerank'][:self.global_config.empty_filter_facts]  # same score order
+
             if len(top_k_facts) == 0:
                 logger.info('No facts found after reranking, return DPR results')
                 sorted_doc_ids, sorted_doc_scores = self.dense_passage_retrieval(query)
@@ -774,7 +779,7 @@ class HippoRAG:
                                                                                              passage_node_weight=self.global_config.passage_node_weight,
                                                                                              extra_seeds=extra_seeds)
                     if self.global_config.rerank_model_name:
-                        sorted_doc_ids, sorted_doc_scores = self.rerank_passages(query, sorted_doc_ids)
+                        sorted_doc_ids, sorted_doc_scores = self.rerank_passages(query, sorted_doc_ids, top_k_facts)
                     extra_seeds = self.entities_of_passages(sorted_doc_ids[:self.global_config.reseed_top_passages])
                 if self.global_config.coverage_seed_bonus or self.global_config.coverage_link_bonus:
                     sorted_doc_ids, sorted_doc_scores = self.select_by_coverage(sorted_doc_ids, sorted_doc_scores, top_k_facts)
@@ -1154,14 +1159,16 @@ class HippoRAG:
                 prompt_user += f'Wikipedia Title: {passage}\n\n'
             prompt_user += 'Question: ' + query_solution.question + '\nThought: '
 
-            if self.prompt_template_manager.is_template_name_valid(name=f'rag_qa_{self.global_config.dataset}'):
+            suffix = f"_{self.global_config.qa_prompt}" if self.global_config.qa_prompt else ""
+            if self.prompt_template_manager.is_template_name_valid(name=f'rag_qa_{self.global_config.dataset}{suffix}'):
                 # find the corresponding prompt for this dataset
-                prompt_dataset_name = self.global_config.dataset
+                prompt_dataset_name = self.global_config.dataset + suffix
             else:
                 # the dataset does not have a customized prompt template yet
                 logger.warning(
                     f"rag_qa_{self.global_config.dataset} does not have a customized prompt template. Using MUSIQUE's prompt template instead.")
-                prompt_dataset_name = 'musique'
+                # a shared variant (e.g. short) still applies: use MuSiQue's variant instead of silently dropping it
+                prompt_dataset_name = 'musique' + suffix if self.prompt_template_manager.is_template_name_valid(name=f'rag_qa_musique{suffix}') else 'musique'
             all_qa_messages.append(
                 self.prompt_template_manager.render(name=f'rag_qa_{prompt_dataset_name}', prompt_user=prompt_user))
 
@@ -2131,7 +2138,8 @@ class HippoRAG:
 
         #Running PPR algorithm based on the passage and phrase weights previously assigned
         ppr_start = time.time()
-        ppr_sorted_doc_ids, ppr_sorted_doc_scores = self.run_ppr(node_weights, damping=self.global_config.damping)
+        edge_weights = self.query_edge_weights(query_fact_scores) if self.global_config.ppr_edge_beta else None
+        ppr_sorted_doc_ids, ppr_sorted_doc_scores = self.run_ppr(node_weights, damping=self.global_config.damping, edge_weights=edge_weights)
         ppr_end = time.time()
 
         self.ppr_time += (ppr_end - ppr_start)
@@ -2181,6 +2189,15 @@ class HippoRAG:
             fact_row_dict = self.fact_embedding_store.get_rows(real_candidate_fact_ids)
             candidate_facts = [ast.literal_eval(fact_row_dict[id]['content']) for id in real_candidate_fact_ids]
             
+            if self.global_config.fact_filter == "none":  # C1: no LLM call, the dense top facts as they are
+                return candidate_fact_indices, candidate_facts, {'facts_before_rerank': candidate_facts, 'facts_after_rerank': candidate_facts}
+            if self.global_config.fact_filter == "ce":  # C1: no LLM call, the cross-encoder keeps 3 of the top-20 dense facts
+                pool = np.argsort(query_fact_scores)[::-1][:20].tolist()
+                pool_facts = [ast.literal_eval(self.fact_embedding_store.get_row(self.fact_node_keys[i])['content']) for i in pool]
+                scores = self.cross_encoder_scores([query] * len(pool), [" ".join(f) for f in pool_facts])
+                keep = np.argsort(scores)[::-1][:3].tolist()
+                return [pool[i] for i in keep], [pool_facts[i] for i in keep], {'facts_before_rerank': candidate_facts, 'facts_after_rerank': [pool_facts[i] for i in keep]}
+
             # Rerank the facts
             top_k_fact_indices, top_k_facts, reranker_dict = self.rerank_filter(query,
                                                                                 candidate_facts,
@@ -2195,20 +2212,23 @@ class HippoRAG:
             logger.error(f"Error in rerank_facts: {str(e)}")
             raise
     
-    def rerank_passages(self, query: str, sorted_doc_ids: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def rerank_passages(self, query: str, sorted_doc_ids: np.ndarray, top_k_facts: Optional[List[Tuple]] = None) -> Tuple[np.ndarray, np.ndarray]:
         """Fuse PPR and cross-encoder ranks of the top rerank_pool passages by weighted RRF; the rest keep PPR order after them."""
         cfg = self.global_config
-        if getattr(self, "_cross_encoder", None) is None or self._cross_encoder[0] != cfg.rerank_model_name:
-            import torch
-            from transformers import AutoModelForSequenceClassification, AutoTokenizer
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            model = AutoModelForSequenceClassification.from_pretrained(
-                cfg.rerank_model_name, torch_dtype=torch.float16 if device == "cuda" else torch.float32).to(device).eval()
-            self._cross_encoder = (cfg.rerank_model_name, AutoTokenizer.from_pretrained(cfg.rerank_model_name), model, {})
+        self.load_cross_encoder()
         _, tokenizer, model, memo = self._cross_encoder
         pool = sorted_doc_ids[:cfg.rerank_pool].tolist()
         if cfg.bm25_top_k:
             pool += [doc_id for doc_id in self.bm25_search(query, cfg.bm25_top_k) if doc_id not in pool]
+        if cfg.bge_top_k:
+            bge = self.bge_search(query, cfg.bge_top_k)
+            if cfg.bge_mode == "pool":
+                pool += [doc_id for doc_id in bge if doc_id not in pool]
+            else:
+                ppr_rank = {doc_id: rank for rank, doc_id in enumerate(sorted_doc_ids.tolist(), start=1)}
+                bge_rank = {doc_id: rank for rank, doc_id in enumerate(bge, start=1)}
+                score = lambda d: 1 / (60 + ppr_rank[d]) + (cfg.bge_fuse_weight / (60 + bge_rank[d]) if d in bge_rank else 0)
+                pool = sorted(set(pool) | set(bge), key=lambda d: -score(d))[:cfg.rerank_pool]
         todo = [doc_id for doc_id in pool if (query, doc_id) not in memo]
         if todo:
             import torch
@@ -2222,13 +2242,174 @@ class HippoRAG:
         # Rank by position in the candidate pool: BM25 extras rank right after the PPR top-rerank_pool instead of at
         # their (often very low) PPR rank, which would keep them out of the top-5 whatever the cross-encoder says.
         fused = {doc_id: 1 / (60 + rank) + cfg.rerank_weight / (60 + ce_rank[doc_id]) for rank, doc_id in enumerate(pool, start=1)}
+        if cfg.rerank_link_weight and top_k_facts:
+            link_rank = self.link_rank(query, pool, top_k_facts, memo)
+            fused = {d: fused[d] + cfg.rerank_link_weight / (60 + link_rank[d]) for d in pool}
         order = sorted(pool, key=lambda d: -fused[d])
         if cfg.rerank_bridge_top:
             fused = self.add_bridge_scores(query, pool, order[:cfg.rerank_bridge_top], fused, memo)
             order = sorted(pool, key=lambda d: -fused[d])
+        if cfg.select_top:
+            chosen = self.llm_select(query, order[:cfg.select_top], top_k_facts if cfg.select_with_facts else None)
+            order = chosen + [d for d in order if d not in chosen]
         rest = sorted_doc_ids[~np.isin(sorted_doc_ids, order)]
         return np.concatenate([np.asarray(order, dtype=sorted_doc_ids.dtype), rest]), \
             np.concatenate([[fused[d] for d in order], np.zeros(len(rest))])
+
+    def load_cross_encoder(self):
+        cfg = self.global_config
+        if getattr(self, "_cross_encoder", None) is None or self._cross_encoder[0] != cfg.rerank_model_name:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = AutoModelForSequenceClassification.from_pretrained(
+                cfg.rerank_model_name, torch_dtype=torch.float16 if device == "cuda" else torch.float32).to(device).eval()
+            self._cross_encoder = (cfg.rerank_model_name, AutoTokenizer.from_pretrained(cfg.rerank_model_name), model, {})
+
+    def cross_encoder_scores(self, queries: List[str], texts: List[str]) -> np.ndarray:
+        """Raw cross-encoder logits of (query, text) pairs, memoised with the passage scores."""
+        import torch
+        self.load_cross_encoder()
+        _, tokenizer, model, memo = self._cross_encoder
+        todo = list(dict.fromkeys((q, t) for q, t in zip(queries, texts) if (q, t) not in memo))
+        for k in range(0, len(todo), 16):
+            batch = todo[k:k + 16]
+            with torch.no_grad():
+                inputs = tokenizer([q for q, _ in batch], [t for _, t in batch], padding=True, truncation=True, max_length=512, return_tensors="pt").to(model.device)
+                memo.update(zip(batch, model(**inputs).logits.view(-1).float().cpu().numpy().tolist()))
+        return np.asarray([memo[(q, t)] for q, t in zip(queries, texts)])
+
+    def random_fact_texts(self, seed: str, n: int) -> List[str]:
+        """n facts drawn from the whole index, deterministic in seed: the control that keeps the input format and length of linked facts."""
+        import random, zlib
+        if getattr(self, "_all_fact_texts", None) is None:
+            self._all_fact_texts = sorted(" ".join(ast.literal_eval(t)) for t in self.fact_embedding_store.get_all_texts())
+        return random.Random(zlib.crc32(seed.encode())).sample(self._all_fact_texts, n)
+
+    def fact_graph(self):
+        """Fact adjacency built once: entity key -> fact indices; fact index -> (entity keys, text)."""
+        if getattr(self, "_fact_adj", None) is None:
+            adj, ends, texts, index = {}, [], [], {}
+            for i, key in enumerate(self.fact_node_keys):
+                s, p, o = ast.literal_eval(self.fact_embedding_store.get_row(key)["content"])
+                a, b = compute_mdhash_id(content=s, prefix="entity-"), compute_mdhash_id(content=o, prefix="entity-")
+                ends.append((a, b))
+                texts.append(" ".join((s, p, o)))
+                index[(s.lower(), p.lower(), o.lower())] = i
+                adj.setdefault(a, []).append(i)
+                adj.setdefault(b, []).append(i)
+            self._fact_adj = (adj, ends, texts, index)
+        return self._fact_adj
+
+    def build_chains(self, facts: List[Tuple], qfs: np.ndarray) -> List[Tuple[float, List[int], set]]:
+        """Beam search over fact edges, starting from every filtered fact (both directions); returns (mean query-fact score, fact ids, entity keys).
+
+        Extending past a filtered fact reaches bridge entities that no filtered fact mentions."""
+        cfg = self.global_config
+        adj, ends, _, index = self.fact_graph()
+        beams = []
+        for f in facts:
+            i = index.get(tuple(x.lower() for x in f))
+            if i is not None:
+                a, b = ends[i]
+                beams += [(float(qfs[i]), [i], b, frozenset((a, b))), (float(qfs[i]), [i], a, frozenset((a, b)))]
+        beams = sorted(beams, key=lambda x: -x[0])[:cfg.rerank_chain_beam]
+        done = list(beams)
+        for _ in range(cfg.rerank_chain_depth - 1):
+            new = []
+            for score, chain, frontier, seen in beams:
+                for j in adj.get(frontier, ()):
+                    a, b = ends[j]
+                    nxt = b if a == frontier else a
+                    if j not in chain and nxt not in seen:
+                        new.append((score + float(qfs[j]), chain + [j], nxt, seen | {nxt}))
+            beams = sorted(new, key=lambda x: -x[0] / len(x[1]))[:cfg.rerank_chain_beam]
+            done += beams
+        unique = {tuple(ch): (sc / len(ch), ch, set(seen)) for sc, ch, _, seen in done}  # a one-fact chain starts in both directions
+        return list(unique.values())
+
+    def link_rank(self, query: str, pool: List[int], facts: List[Tuple], memo: dict) -> Dict[int, int]:
+        """Cross-encoder rank of each candidate scored with the question plus the filtered facts that share an entity with it.
+
+        A fact (s, p, o) links a passage when the passage contains the entity s or o: for a bridge passage that never repeats
+        the question's words this is the only visible connection. Candidates without a linked fact keep their plain score."""
+        _, tokenizer, model, _ = self._cross_encoder
+        self.entities_of_passages(np.asarray([], dtype=int))  # builds self._chunk_entities
+        fact_ents = [({compute_mdhash_id(content=f[0].lower(), prefix="entity-"), compute_mdhash_id(content=f[2].lower(), prefix="entity-")}, " ".join(f))
+                     for f in facts]
+        control, k = self.global_config.rerank_link_control, self.global_config.rerank_link_facts
+        linked, n_linked = {}, {}
+        chains = None
+        if self.global_config.rerank_chain_beam:
+            chains = sorted(self.build_chains(facts, self.get_fact_scores(query)), key=lambda c: -c[0])
+            fact_text = self.fact_graph()[2]
+        trace = self.__dict__.setdefault("link_trace", {})
+        for d in pool:
+            ents = self._chunk_entities.get(self.passage_node_keys[d], set())
+            texts = [t for e, t in fact_ents if e & ents][:k]
+            if chains is not None:  # M4: the best chains that touch the passage replace the loose linked facts
+                touching = [c for c in chains if c[2] & ents][:self.global_config.rerank_chain_n]
+                trace[(query, d)] = (len(texts), len(touching))
+                texts = [" -> ".join(fact_text[i] for i in c[1]) for c in touching]
+                if control == "random":  # control: random facts in the same chain shape (same number of facts per chain)
+                    texts = [" -> ".join(self.random_fact_texts(f"{query}|{d}|{j}", len(c[1]))) for j, c in enumerate(touching)]
+            n_linked[d] = len(texts)
+            if texts and control == "random" and chains is None:
+                texts = self.random_fact_texts(f"{query}|{d}", len(texts))
+            elif control == "query":  # same facts for every candidate: tests per-passage linking
+                texts = [t for _, t in fact_ents][:k]
+            elif not texts and self.global_config.rerank_link_scale == "fill":  # unlinked: same input format as linked candidates
+                texts = [t for _, t in fact_ents][:k]
+            if texts:
+                linked[d] = f"{query}\nRelated facts: " + "; ".join(texts)
+        if control == "boost":  # no cross-encoder: linked candidates first (more links first), PPR order otherwise
+            return {d: r for r, d in enumerate(sorted(pool, key=lambda d: -n_linked[d]), start=1)}
+        todo = [d for d in linked if (linked[d], d) not in memo]
+        if todo:
+            import torch
+            passages = [self.chunk_embedding_store.get_row(self.passage_node_keys[d])["content"] for d in todo]
+            with torch.no_grad():
+                inputs = tokenizer([linked[d] for d in todo], passages, padding=True, truncation=True, max_length=512,
+                                   return_tensors="pt").to(model.device)
+                logits = model(**inputs).logits.view(-1).float().cpu().numpy()
+            memo.update({(linked[d], d): float(score) for d, score in zip(todo, logits)})
+        score = {d: memo[(linked[d], d)] if d in linked else memo[(query, d)] for d in pool}
+        if self.global_config.rerank_link_scale == "max":
+            score = {d: max(s, memo[(query, d)]) for d, s in score.items()}
+        return {d: r for r, d in enumerate(sorted(pool, key=lambda d: -score[d]), start=1)}
+
+    def llm_select(self, query: str, candidates: List[int], facts: Optional[List[Tuple]] = None) -> List[int]:
+        """One LLM call picks qa_top_k of the candidates (jointly, so bridge passages can be kept); missing picks are filled in rank order.
+
+        M5: with facts (the filtered triples) the call also sees the graph facts that name the entities of the chain."""
+        k = self.global_config.qa_top_k
+        memo = self.__dict__.setdefault("_select_memo", {})
+        key = (query, tuple(candidates), tuple(map(tuple, facts or [])))
+        if key not in memo:
+            texts = [self.chunk_embedding_store.get_row(self.passage_node_keys[d])["content"] for d in candidates]
+            listing = "\n\n".join(f"[{i}] {text}" for i, text in enumerate(texts, start=1))
+            known = ("Facts from a knowledge graph that are relevant to the question (they name entities of the chain; "
+                     "a passage about one of these entities may be an intermediate passage):\n"
+                     + "\n".join(f"- {' '.join(f)}" for f in facts) + "\n\n") if facts else ""
+            messages = [
+                {"role": "system", "content": "You select evidence for multi-hop questions: answering needs a chain of passages, "
+                 "so besides the passage with the final answer you must keep the intermediate passages that identify the entities in the chain."},
+                {"role": "user", "content": f"Question: {query}\n\n{known}Candidate passages:\n\n{listing}\n\n"
+                 f"Pick the {k} passages that together contain all the evidence needed to answer the question. "
+                 f"Reply with only their numbers separated by commas, most useful first."},
+            ]
+            llm = self.llm_model if self.global_config.select_llm == "index" else getattr(self, "qa_llm", self.llm_model)
+            reply, metadata, cache_hit = llm.infer(messages)
+            if not cache_hit:
+                usage = self.__dict__.setdefault("select_usage", [0, 0])
+                usage[0] += metadata.get("prompt_tokens", 0)
+                usage[1] += metadata.get("completion_tokens", 0)
+            picked = []
+            for number in re.findall(r"\d+", reply or ""):
+                if 1 <= int(number) <= len(candidates) and candidates[int(number) - 1] not in picked:
+                    picked.append(candidates[int(number) - 1])
+            memo[key] = picked[:k] + [d for d in candidates if d not in picked][:max(0, k - len(picked))]
+        return memo[key]
 
     def add_bridge_scores(self, query: str, pool: List[int], bridges: List[int], fused: Dict[int, float], memo: dict) -> Dict[int, float]:
         """Add w/(60+rank) of the bridge-conditioned cross-encoder score: max over bridges b != d of CE(question + b, d).
@@ -2249,6 +2430,36 @@ class HippoRAG:
         score = {d: max((memo[(query, b, d)] for b in bridges if b != d), default=memo[(query, d)]) for d in pool}
         rank = {d: r for r, d in enumerate(sorted(pool, key=lambda d: -score[d]), start=1)}
         return {d: fused[d] + self.global_config.rerank_bridge_weight / (60 + rank[d]) for d in pool}
+
+    def bge_search(self, query: str, top_k: int) -> List[int]:
+        """Dense retrieval with cfg.bge_model_name (CLS pooling, cosine); passage vectors are cached next to the index. Best first."""
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+        cfg = self.global_config
+        if getattr(self, "_bge", None) is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            tokenizer = AutoTokenizer.from_pretrained(cfg.bge_model_name)
+            model = AutoModel.from_pretrained(cfg.bge_model_name, torch_dtype=torch.float16 if device == "cuda" else torch.float32).to(device).eval()
+            embed = lambda texts: torch.cat([torch.nn.functional.normalize(model(**tokenizer(texts[i:i + 16], padding=True, truncation=True, max_length=512, return_tensors="pt").to(device)).last_hidden_state[:, 0].float(), dim=-1).cpu()
+                                             for i in range(0, len(texts), 16)]).numpy()
+            cache = os.path.join(self.working_dir, f"bge_{cfg.bge_model_name.replace('/', '_')}_passages.npz")
+            keys = np.asarray(self.passage_node_keys)
+            if os.path.exists(cache) and np.array_equal(np.load(cache)["keys"], keys):
+                vectors = np.load(cache)["vectors"]
+            else:
+                rows = self.chunk_embedding_store.get_rows(self.passage_node_keys)
+                texts = [rows[key]["content"] for key in self.passage_node_keys]
+                order = np.argsort([len(t) for t in texts])  # similar lengths per batch: less padding
+                vectors = np.zeros((len(texts), 1024 if "m3" in cfg.bge_model_name else model.config.hidden_size), dtype=np.float32)
+                with torch.no_grad():
+                    vectors[order] = embed([texts[i] for i in order])
+                np.savez(cache, keys=keys, vectors=vectors)
+            self._bge = (embed, vectors, {})
+        embed, vectors, memo = self._bge
+        if query not in memo:
+            with torch.no_grad():
+                memo[query] = embed([query])[0]
+        return np.argsort(-(vectors @ memo[query]))[:top_k].tolist()
 
     def bm25_search(self, query: str, top_k: int, k1: float = 1.5, b: float = 0.75) -> List[int]:
         """Okapi BM25 over passage text (lowercased \\w+ tokens); returns passage indices, best first."""
@@ -2319,9 +2530,31 @@ class HippoRAG:
             return phrase_weights + passage_weights
         return alpha * passage_weights / passage_mass + (1 - alpha) * phrase_weights / phrase_mass
 
+    def query_edge_weights(self, query_fact_scores: np.ndarray) -> np.ndarray:
+        """Static edge weights with every fact edge scaled by (0.05 + its best query-fact score) ** ppr_edge_beta."""
+        if not hasattr(self, "_fact_edge_index"):
+            # shortcut: built once per loaded graph, rebuild if the graph is re-indexed in the same process
+            eids, fids = [], []
+            for i, key in enumerate(self.fact_node_keys):
+                s, _, o = ast.literal_eval(self.fact_embedding_store.get_row(key)["content"])
+                u = self.node_name_to_vertex_idx.get(compute_mdhash_id(content=s, prefix="entity-"))
+                v = self.node_name_to_vertex_idx.get(compute_mdhash_id(content=o, prefix="entity-"))
+                eid = self.graph.get_eid(u, v, directed=False, error=False) if u is not None and v is not None and u != v else -1
+                if eid >= 0:
+                    eids.append(eid)
+                    fids.append(i)
+            self._fact_edge_index = (np.asarray(eids, dtype=int), np.asarray(fids, dtype=int))
+        eids, fids = self._fact_edge_index
+        eta = np.zeros(self.graph.ecount())
+        np.maximum.at(eta, eids, query_fact_scores[fids])  # an entity pair can carry several facts
+        scale = np.ones(self.graph.ecount())
+        scale[eids] = (0.05 + eta[eids]) ** self.global_config.ppr_edge_beta
+        return np.asarray(self.graph.es["weight"], dtype=float) * scale
+
     def run_ppr(self,
                 reset_prob: np.ndarray,
-                damping: float =0.5) -> Tuple[np.ndarray, np.ndarray]:
+                damping: float =0.5,
+                edge_weights: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Runs Personalized PageRank (PPR) on a graph and computes relevance scores for
         nodes corresponding to document passages. The method utilizes a damping
@@ -2351,7 +2584,7 @@ class HippoRAG:
             damping=damping,
             # HippoRAG propagates relevance over the undirected projection of its provenance graph.
             directed=False,
-            weights='weight',
+            weights='weight' if edge_weights is None else edge_weights.tolist(),
             reset=reset_prob,
             implementation='prpack'
         )

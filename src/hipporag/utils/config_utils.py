@@ -112,6 +112,68 @@ class BaseConfig:
         default=0,
         metadata={"help": "Add the top-k BM25 passages to the cross-encoder pool (needs rerank_model_name); 0 disables."}
     )
+    bge_top_k: int = field(
+        default=0,
+        metadata={"help": "Second retriever: BGE dense top-k joins the cross-encoder pool (bge_mode) (needs rerank_model_name); 0 disables."}
+    )
+    bge_mode: str = field(
+        default="pool",
+        metadata={"help": "pool: add the BGE top-k passages missing from the PPR top rerank_pool; fuse: choose the rerank_pool passages by RRF of PPR rank and BGE rank (BGE ranks beyond bge_top_k count nothing)."}
+    )
+    bge_fuse_weight: float = field(
+        default=1.0,
+        metadata={"help": "fuse mode: RRF weight of the BGE rank against the PPR rank."}
+    )
+    bge_model_name: str = field(
+        default="BAAI/bge-m3",
+        metadata={"help": "Hugging Face embedding model of the BGE branch (CLS pooling, normalized)."}
+    )
+    select_top: int = field(
+        default=0,
+        metadata={"help": "One LLM call picks qa_top_k passages out of the top-select_top reranked ones (needs rerank_model_name, select_top <= rerank_pool); 0 disables."}
+    )
+    select_with_facts: bool = field(
+        default=False,
+        metadata={"help": "M5: the select_top call also sees the filtered triples (graph facts naming the chain's entities)."}
+    )
+    select_llm: str = field(
+        default="qa",
+        metadata={"help": "LLM of the select_top call: qa (the online --qa_llm_name) or index (the --llm_name used for OpenIE, temperature 0)."}
+    )
+    qa_prompt: str = field(
+        default="",
+        metadata={"help": "Suffix of the QA prompt template: rag_qa_<dataset>_<qa_prompt> (e.g. short); empty keeps rag_qa_<dataset>."}
+    )
+    rerank_link_weight: float = field(
+        default=0.0,
+        metadata={"help": "Third RRF term: the cross-encoder also scores each candidate with the question plus the filtered facts that share an entity with it (graph links); 0 disables."}
+    )
+    rerank_link_facts: int = field(
+        default=3,
+        metadata={"help": "At most this many linked filtered facts are appended to the question for a candidate."}
+    )
+    empty_filter_facts: int = field(
+        default=0,
+        metadata={"help": "M2: when the recognition-memory filter keeps no fact, use this many top unfiltered facts (by query-fact similarity) as seeds and CE facts instead of falling back to dense retrieval; 0 keeps the fallback."}
+    )
+    fact_filter: str = field(
+        default="llm",
+        metadata={"help": "C1: who filters the top dense facts. llm = recognition-memory LLM call (HippoRAG 2); none = keep the linking_top_k dense facts (no LLM call); ce = rerank_model_name scores the top-20 dense facts and keeps 3 (no LLM call)."}
+    )
+    rerank_chain_beam: int = field(
+        default=0,
+        metadata={"help": "M3/M4: beam width of the evidence-chain search over fact edges; the best chains touching a candidate replace its loose linked facts in the cross-encoder input. 0 disables."}
+    )
+    rerank_chain_depth: int = field(default=3, metadata={"help": "Maximum number of facts in a chain."})
+    rerank_chain_n: int = field(default=1, metadata={"help": "Chains appended to the question per candidate."})
+    rerank_link_scale: str = field(
+        default="",
+        metadata={"help": "How unlinked candidates share a scale with linked ones: 'fill' scores them with the first filtered facts too; 'max' takes max(linked, plain) per candidate; empty keeps the plain score for unlinked candidates."}
+    )
+    rerank_link_control: str = field(
+        default="",
+        metadata={"help": "Ablation: 'random' keeps which candidates are linked but replaces their linked facts with random facts from the index; 'query' gives every candidate the same first filtered facts; 'boost' skips the cross-encoder and ranks linked candidates first; empty uses the real linked facts."}
+    )
     rerank_bridge_top: int = field(
         default=0,
         metadata={"help": "Also score each candidate with the question extended by each of the top-m reranked passages as bridge (max over m) and add a third RRF term; 0 disables."}
@@ -240,6 +302,10 @@ class BaseConfig:
     damping: float = field(
         default=0.5,
         metadata={"help": "Damping factor for ppr algorithm."}
+    )
+    ppr_edge_beta: float = field(
+        default=0.0,
+        metadata={"help": "Per-query PPR edge weights: fact edges are scaled by (0.05 + best query-fact score on the edge)^beta (the deterministic limit of ant-colony walks without pheromone); 0 keeps the static weights."}
     )
     
     
@@ -434,10 +500,30 @@ class BaseConfig:
             raise ValueError("passage_node_weight cannot be negative.")
         if self.rerank_pool < 1 or self.rerank_weight < 0:
             raise ValueError("rerank_pool must be at least 1 and rerank_weight non-negative.")
+        if self.rerank_link_weight < 0 or self.rerank_link_facts < 1:
+            raise ValueError("rerank_link_weight must be non-negative and rerank_link_facts at least 1.")
+        if self.ppr_edge_beta < 0:
+            raise ValueError("ppr_edge_beta cannot be negative.")
+        if self.fact_filter not in ("llm", "none", "ce"):
+            raise ValueError("fact_filter must be llm, none or ce.")
+        if self.fact_filter == "ce" and not self.rerank_model_name:
+            raise ValueError("fact_filter=ce needs rerank_model_name.")
+        if self.empty_filter_facts < 0:
+            raise ValueError("empty_filter_facts cannot be negative.")
+        if self.rerank_chain_beam < 0 or self.rerank_chain_depth < 1 or self.rerank_chain_n < 1:
+            raise ValueError("rerank_chain_beam must be non-negative, rerank_chain_depth and rerank_chain_n at least 1.")
+        if self.rerank_link_scale not in ("", "fill", "max"):
+            raise ValueError("rerank_link_scale must be empty, fill or max.")
+        if self.rerank_link_control not in ("", "random", "query", "boost"):
+            raise ValueError("rerank_link_control must be empty, random, query or boost.")
         if self.rerank_bridge_top < 0 or self.rerank_bridge_weight < 0:
             raise ValueError("rerank_bridge_top and rerank_bridge_weight must be non-negative.")
         if self.bm25_top_k < 0:
             raise ValueError("bm25_top_k must be non-negative.")
+        if self.select_top < 0 or self.select_llm not in ("qa", "index"):
+            raise ValueError("select_top must be non-negative and select_llm qa or index.")
+        if self.bge_top_k < 0 or self.bge_fuse_weight < 0 or self.bge_mode not in ("pool", "fuse"):
+            raise ValueError("bge_top_k and bge_fuse_weight must be non-negative and bge_mode pool or fuse.")
         if self.reseed_top_passages < 0 or self.reseed_weight < 0:
             raise ValueError("reseed_top_passages and reseed_weight must be non-negative.")
         if self.coverage_seed_bonus < 0 or self.coverage_link_bonus < 0 or self.coverage_pool < 1:
